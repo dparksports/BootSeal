@@ -1,0 +1,355 @@
+using System.Text.Json;
+using BootSeal.Core;
+using BootSeal.Platform;
+using BootSeal.Tpm;
+
+namespace BootSeal.Cli;
+
+/// <summary>
+/// Exit codes (so scheduled tasks / AutoCommand can react):
+///   0 clean (or no baseline yet)   1 needs review   2 tamper suspected   3 error
+/// </summary>
+public static class Program
+{
+    private const string ToolVersion = "BootSeal 0.1.0";
+
+    public static int Main(string[] args)
+    {
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
+        string command = args.Length > 0 ? args[0].ToLowerInvariant() : "verify";
+        try
+        {
+            return command switch
+            {
+                "baseline" => RunBaseline(args),
+                "verify" => RunVerify(),
+                "report" => RunReport(args),
+                "dbx-check" => RunDbxCheck(),
+                "status" => RunStatus(),
+                "--help" or "-h" or "help" => Help(),
+                _ => Unknown(command),
+            };
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.Error.WriteLine($"error: {ex.Message}");
+            Console.ResetColor();
+            return 3;
+        }
+    }
+
+    // ---------------------------------------------------------------- baseline
+
+    private static int RunBaseline(string[] args)
+    {
+        bool force = args.Contains("--force");
+        string reason = ReadOption(args, "--reason") ?? "initial baseline";
+
+        var store = new JsonBaselineStore();
+        var existing = store.Load(out _, out _);
+        if (existing is not null && !force)
+        {
+            Console.WriteLine($"A baseline already exists (created {existing.CreatedUtc:u}, reason: \"{existing.Reason}\").");
+            Console.WriteLine("Re-baselining without acknowledging it erases the reference point.");
+            Console.WriteLine("Verify first (`BootSeal verify`), then re-run with --force --reason \"why\".");
+            return 1;
+        }
+
+        Console.WriteLine("Capturing boot evidence and building the baseline...");
+        var bundle = CaptureBundle();
+        var manifest = new BaselineManifest(
+            SchemaVersion: 1,
+            CreatedUtc: bundle.CapturedUtc,
+            CreatedByTool: ToolVersion,
+            Reason: reason,
+            BootKey: bundle.BootKey,
+            Pcrs: bundle.Pcrs ?? throw new InvalidOperationException("No TPM evidence available - cannot create a PCR baseline on this machine."),
+            EspFiles: bundle.EspFiles,
+            Bcd: bundle.Bcd,
+            WinRe: bundle.WinRe,
+            Gpt: bundle.Gpt,
+            Uefi: bundle.Uefi,
+            DeviceGuard: bundle.DeviceGuard);
+
+        store.Save(manifest);
+        string digest = store.CurrentBaselineDigest;
+
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"Baseline saved to {store.Location}");
+        Console.ResetColor();
+        Console.WriteLine($"  ESP files:      {manifest.EspFiles.Count}");
+        Console.WriteLine($"  Partitions:     {manifest.Gpt?.Partitions.Count.ToString() ?? "n/a"}");
+        Console.WriteLine($"  Secure Boot:    {Format(manifest.Uefi?.SecureBoot)}  Setup Mode: {Format(manifest.Uefi?.SetupMode)}");
+        Console.WriteLine($"  VBS:            {(manifest.DeviceGuard?.VbsStatus == 2 ? "running" : manifest.DeviceGuard?.VbsStatus.ToString() ?? "n/a")}");
+        Console.WriteLine();
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"Baseline digest: {digest}");
+        Console.ResetColor();
+        Console.WriteLine("Record this digest somewhere off-machine (password manager, printed paper). " +
+                          "If it ever changes without you running --force, your baseline was rewritten.");
+        if (bundle.ProbeErrors.Count > 0)
+            PrintProbeErrors(bundle);
+        return 0;
+    }
+
+    // ---------------------------------------------------------------- verify
+
+    private static int RunVerify()
+    {
+        var store = new JsonBaselineStore();
+        var baseline = store.Load(out _, out _);
+        if (store.LastError is not null)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine(store.LastError);
+            Console.ResetColor();
+        }
+
+        var bundle = CaptureBundle();
+        var verdict = VerdictEngine.Evaluate(baseline, bundle);
+
+        PrintVerdict(verdict, bundle);
+        if (baseline is not null)
+            store.AppendHistory(verdict, bundle.BootKey, store.CurrentBaselineDigest);
+
+        return verdict.Severity switch
+        {
+            Severity.Critical => 2,
+            Severity.Warning => 1,
+            _ => 0,
+        };
+    }
+
+    // ---------------------------------------------------------------- report
+
+    private static int RunReport(string[] args)
+    {
+        int last = 10;
+        if (ReadOption(args, "--last") is { } raw && int.TryParse(raw, out var parsed)) last = parsed;
+
+        var store = new JsonBaselineStore();
+        var lines = store.ReadHistory(last);
+        if (lines.Count == 0)
+        {
+            Console.WriteLine("No history yet - run `BootSeal verify`.");
+            return 0;
+        }
+        Console.WriteLine($"Last {lines.Count} check(s):");
+        foreach (var line in lines)
+        {
+            JsonBaselineStore.HistoryEntry? row;
+            try
+            {
+                row = JsonSerializer.Deserialize<JsonBaselineStore.HistoryEntry>(line, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+            }
+            catch
+            {
+                row = null;
+            }
+            if (row is null)
+            {
+                Console.WriteLine($"  (unreadable history line: {line[..Math.Min(80, line.Length)]})");
+                continue;
+            }
+            var color = row.Severity switch
+            {
+                "Critical" => ConsoleColor.Red,
+                "Warning" => ConsoleColor.Yellow,
+                _ => ConsoleColor.Green,
+            };
+            Console.ForegroundColor = color;
+            Console.WriteLine($"  {row.Utc:u}  {row.Kind,-20} {row.Summary}");
+            Console.ResetColor();
+        }
+        return 0;
+    }
+
+    // ---------------------------------------------------------------- dbx-check
+
+    private static int RunDbxCheck()
+    {
+        ProcessUtil.RequireElevation("read Secure Boot databases and the ESP");
+
+        Console.WriteLine("Reading dbx (revocation database)...");
+        var uefi = new UefiVarSource();
+        var dbxRaw = uefi.ReadDbxRaw();
+        if (dbxRaw is null)
+        {
+            Console.WriteLine("  No dbx present (Secure Boot is likely disabled or the firmware never received one).");
+            return 1;
+        }
+        var dbx = EfiSignatureList.Parse(dbxRaw);
+        Console.WriteLine($"  dbx: {dbx.TotalSignatures} signature(s), {dbx.Certificates.Count} certificate(s), " +
+                          $"{dbx.Sha256Hashes.Count} sha256 hash(es).");
+        foreach (var warning in dbx.Warnings.Take(5))
+            Console.WriteLine($"  warning: {warning}");
+
+        bool blackLotusRevoked = EfiSignatureList.ContainsHash(dbx, EfiSignatureList.BlackLotusVulnerableBootmgrSha256);
+        Console.WriteLine(blackLotusRevoked
+            ? "  Baton Drop / BlackLotus bootloader (KB5025885): REVOKED in dbx."
+            : "  Baton Drop / BlackLotus bootloader (KB5025885): NOT revoked - a vulnerable bootmgr could still boot.");
+
+        Console.WriteLine("Hashing the active bootloader on the ESP...");
+        var esp = new EspSource().Snapshot();
+        string? relative = esp.Select(f => f.Path)
+            .FirstOrDefault(p => p is "efi\\microsoft\\boot\\bootmgfw.efi" or "efi\\boot\\bootx64.efi");
+        if (relative is null)
+        {
+            Console.WriteLine("  No Windows bootloader found on the ESP (no efi\\microsoft\\boot\\bootmgfw.efi nor efi\\boot\\bootx64.efi).");
+            return 1;
+        }
+        var letter = VolumeMount.AcquireLetter();
+        VolumeMount.MountEfi(letter);
+        string peHash;
+        try
+        {
+            // ESP is FAT32: case-insensitive, so the normalized relative path addresses it directly.
+            peHash = PeImageHash.ComputeSha256($@"{letter}:\{relative}");
+        }
+        finally
+        {
+            try { VolumeMount.Unmount(letter); } catch { /* best-effort */ }
+        }
+        Console.WriteLine($"  Current bootmgr PE image hash: {peHash}");
+
+        if (EfiSignatureList.ContainsHash(dbx, peHash))
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.WriteLine("  DANGER: the currently installed bootloader's hash IS in dbx. Do NOT apply further dbx");
+            Console.ResetColor();
+            Console.WriteLine("  updates before restoring the bootloader - the next revocation can brick boot.");
+            return 2;
+        }
+        Console.WriteLine("  Brick-safety OK: current bootloader is not itself revoked.");
+        return blackLotusRevoked ? 0 : 1;
+    }
+
+    // ---------------------------------------------------------------- status
+
+    private static int RunStatus()
+    {
+        Console.WriteLine($"Elevated:        {ProcessUtil.IsElevated}");
+        Console.WriteLine($"Boot key:        {new EventLogBootAnchor().CurrentBootKey()}");
+
+        var tpm = new TpmEvidence();
+        Console.WriteLine($"TPM 2.0 (TBS):   {tpm.IsAvailable}");
+        if (tpm.IsAvailable)
+        {
+            var pcrs = tpm.ReadPcrs();
+            foreach (var (index, value) in pcrs.Values.OrderBy(kv => kv.Key))
+                Console.WriteLine($"  PCR{index}: {value}");
+        }
+
+        if (ProcessUtil.IsElevated)
+        {
+            var uefi = new UefiVarSource().Capture();
+            if (uefi is not null)
+            {
+                Console.WriteLine($"Secure Boot:     {Format(uefi.SecureBoot)}   Setup Mode: {Format(uefi.SetupMode)}");
+                Console.WriteLine($"db certs:        {uefi.DbCertThumbprints.Count}   dbx signatures: {uefi.DbxCount}");
+            }
+            var guard = new DeviceGuardSource().Capture();
+            if (guard is not null)
+                Console.WriteLine($"VBS:             {guard.VbsStatus switch { 2 => "running", 1 => "configured, not running", _ => "off" }}" +
+                                  (guard.RunningServices.Count > 0 ? $" ({string.Join(", ", guard.RunningServices)})" : ""));
+            Console.WriteLine($"BitLocker events since boot: {new BitLockerProbe().CountEventsSinceBoot()}");
+        }
+        else
+        {
+            Console.WriteLine("(run elevated for Secure Boot / VBS / BitLocker / ESP status)");
+        }
+
+        var store = new JsonBaselineStore();
+        var baseline = store.Load(out _, out _);
+        Console.WriteLine($"Baseline:        {(baseline is null ? "none - run `BootSeal baseline`" : $"created {baseline.CreatedUtc:u}, digest {store.CurrentBaselineDigest[..16]}...")}");
+        return 0;
+    }
+
+    // ---------------------------------------------------------------- plumbing
+
+    private static EvidenceBundle CaptureBundle()
+    {
+        return EvidenceCapturer.Capture(
+            new EventLogBootAnchor(),
+            new TpmEvidence(),
+            new EspSource(),
+            bcd: new BcdSource(),
+            winre: new WinReSource(),
+            gpt: new GptSource(),
+            uefi: new UefiVarSource(),
+            deviceGuard: new DeviceGuardSource(),
+            bitLocker: new BitLockerProbe());
+    }
+
+    private static void PrintVerdict(Verdict verdict, EvidenceBundle bundle)
+    {
+        (ConsoleColor color, string mark) = verdict.Severity switch
+        {
+            Severity.Critical => (ConsoleColor.Red, "!!"),
+            Severity.Warning => (ConsoleColor.Yellow, " ?"),
+            _ => (ConsoleColor.Green, "OK"),
+        };
+        Console.ForegroundColor = color;
+        Console.WriteLine($"{mark} [{verdict.Kind}] {verdict.Summary}");
+        Console.ResetColor();
+
+        foreach (var finding in verdict.Findings)
+        {
+            var prefix = finding.Severity switch
+            {
+                Severity.Critical => "  !! ",
+                Severity.Warning => "   ? ",
+                _ => "     ",
+            };
+            Console.WriteLine($"{prefix}[{finding.Area}] {finding.Detail}");
+        }
+        if (bundle.ProbeErrors.Count > 0)
+            PrintProbeErrors(bundle);
+    }
+
+    private static void PrintProbeErrors(EvidenceBundle bundle)
+    {
+        Console.ForegroundColor = ConsoleColor.DarkYellow;
+        Console.WriteLine("  probes that could not run:");
+        foreach (var err in bundle.ProbeErrors)
+            Console.WriteLine($"     - {err}");
+        Console.ResetColor();
+    }
+
+    private static string Format(bool? value) => value switch
+    {
+        true => "on",
+        false => "OFF",
+        null => "n/a",
+    };
+
+    private static string? ReadOption(string[] args, string name)
+    {
+        int index = Array.IndexOf(args, name);
+        return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
+    }
+
+    private static int Help()
+    {
+        Console.WriteLine("""
+            BootSeal - TPM-anchored boot-chain and partition tamper detection for Windows
+
+              BootSeal baseline [--force --reason "why"]   create (or consciously replace) the trusted reference
+              BootSeal verify                             check partitions against the baseline and this boot's measurements
+              BootSeal report [--last N]                  show recent verdict history
+              BootSeal dbx-check                          Secure Boot revocation status + bootloader brick-safety
+              BootSeal status                             quick state: TPM, PCRs, Secure Boot, VBS, baseline
+
+            Exit codes: 0 clean, 1 needs review, 2 tamper suspected, 3 error.
+            All commands that touch the ESP, the TPM, or the partition table need an elevated terminal.
+            """);
+        return 0;
+    }
+
+    private static int Unknown(string command)
+    {
+        Console.Error.WriteLine($"Unknown command '{command}'. Try `BootSeal help`.");
+        return 3;
+    }
+}

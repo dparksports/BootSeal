@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/BootSeal.Cli/BootSeal.Cli.csproj" />
+    <Project Path="src/BootSeal.Core/BootSeal.Core.csproj" />
+    <Project Path="src/BootSeal.Platform/BootSeal.Platform.csproj" />
+    <Project Path="src/BootSeal.Service/BootSeal.Service.csproj" />
+    <Project Path="src/BootSeal.Tpm/BootSeal.Tpm.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/BootSeal.Tests/BootSeal.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,28 @@
+namespace BootSeal.Core;
+
+/// <summary>Snapshots the EFI System Partition contents. Implementations mount/unmount and require elevation.</summary>
+public interface IEspFileSource
+{
+    IReadOnlyList<FileRecord> Snapshot();
+}
+
+/// <summary>Boot-time evidence from the TPM: PCR values and the per-file digests the boot chain measured into the TCG log.</summary>
+public interface ITpmEvidenceSource
+{
+    bool IsAvailable { get; }
+    PcrBank ReadPcrs();
+    IReadOnlyList<TcgFileDigest> ReadBootMeasuredFiles();
+}
+
+public interface IBcdSource { BcdAudit? Capture(); }
+public interface IWinReSource { WinReAudit? Capture(); }
+public interface IGptSource { GptLayout? Capture(); }
+public interface IUefiPolicySource { UefiPolicyState? Capture(); }
+public interface IDeviceGuardSource { DeviceGuardState? Capture(); }
+public interface IBitLockerProbe { int CountEventsSinceBoot(); }
+
+/// <summary>An anchor that changes on every real boot (not on hibernate resume), so PCR baselines can be tied to a boot session.</summary>
+public interface IBootAnchor
+{
+    string CurrentBootKey();
+}

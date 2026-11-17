@@ -1,0 +1,15 @@
+# Build artifacts
+bin/
+obj/
+.vs/
+*.user
+artifacts/
+publish/
+
+# Runtime data - never commit a real machine's boot evidence or baselines
+baseline.json
+baseline.json.tmp
+history.jsonl
+*.tcg
+*.bcd
+uefi_snapshot.json
