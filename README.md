@@ -75,8 +75,16 @@ The baseline digest is printed at creation - **record it somewhere off-machine**
 ## Building
 
 ```text
+scripts\ci.cmd                 # or: powershell -ExecutionPolicy Bypass -File scripts\ci.ps1
+```
+
+Local CI runs the exact steps of [.github/workflows/ci.yml](.github/workflows/ci.yml) on your machine: Release build, the full test suite (36 tests, offline fixtures), and a CLI smoke check. Run it from an **elevated** shell to also exercise the hardware paths (TPM, ESP, Secure Boot) - non-elevated runs verify the build and test suite, which is the gate.
+
+To run the pieces by hand:
+
+```text
 dotnet build -c Release
-dotnet test -c Release
+tests\BootSeal.Tests\bin\Release\net10.0\BootSeal.Tests.exe
 ```
 
 Pure-fixture tests run everywhere (CI included); anything needing a real TPM, elevation, or the ESP degrades gracefully and is exercised on real hardware.
