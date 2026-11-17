@@ -11,7 +11,7 @@ namespace BootSeal.Cli;
 /// </summary>
 public static class Program
 {
-    private const string ToolVersion = "BootSeal 0.1.0";
+    private const string ToolVersion = "BootSeal 2026.11.17.1";
 
     public static int Main(string[] args)
     {

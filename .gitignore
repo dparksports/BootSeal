@@ -5,6 +5,9 @@ obj/
 *.user
 artifacts/
 publish/
+release-stage/
+*.zip
+checksums.txt
 
 # Runtime data - never commit a real machine's boot evidence or baselines
 baseline.json
