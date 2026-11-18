@@ -127,7 +127,7 @@ The allow-list lives in `allowlist.json` next to the baseline and applies to `ve
 scripts\ci.cmd                 # or: powershell -ExecutionPolicy Bypass -File scripts\ci.ps1
 ```
 
-Local CI runs the exact steps of [.github/workflows/ci.yml](.github/workflows/ci.yml) on your machine: Release build, the full test suite (36 tests, offline fixtures), and a CLI smoke check. Run it from an **elevated** shell to also exercise the hardware paths (TPM, ESP, Secure Boot) - non-elevated runs verify the build and test suite, which is the gate.
+Local CI is the only CI - BootSeal deliberately does not use GitHub Actions. `scripts\ci.ps1` runs the full gate on your machine: Release build, the test suite (79 offline fixture tests), and a CLI smoke check. Run it from an **elevated** shell to also exercise the hardware paths (TPM, ESP, Secure Boot) - non-elevated runs verify the build and test suite, which is the gate.
 
 To run the pieces by hand:
 
