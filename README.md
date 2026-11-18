@@ -29,6 +29,7 @@ BootSeal closes that gap. It anchors boot evidence in hardware (the TPM), then c
 | `BaselineDrift` | ESP/WinRE/partitions drifted from baseline with no boot-chain change (a stored payload) | review → critical |
 | `PolicyChanged` | Secure Boot db/dbx changed - usually a Windows revocation update | review |
 | `PolicyRegression` | Secure Boot turned off or firmware entered Setup Mode | **critical** |
+| `AnomalyDetected` | Baseline-free anomaly pattern (see scanning section) | review → **critical** |
 | `Inconclusive` | No TPM evidence available this session | review |
 
 ## Using it
@@ -36,22 +37,31 @@ BootSeal closes that gap. It anchors boot evidence in hardware (the TPM), then c
 Requires: Windows 10/11, UEFI + GPT, TPM 2.0, an elevated terminal.
 
 ```text
-BootSeal baseline                    # once, on a machine you trust - creates the reference
-BootSeal verify                      # any time; designed to run at every boot
+BootSeal install                     # register the boot-time gate + logon alert as scheduled tasks
+BootSeal baseline [--yes]            # once, on a machine you trust - creates the reference (guided)
+BootSeal verify                      # any time; the installed gate runs it at every boot
+BootSeal scan                        # baseline-free anomaly patterns on the boot partitions
 BootSeal report --last 20            # verdict history
 BootSeal dbx-check                   # Secure Boot revocation status + bootloader brick-safety
-BootSeal status                      # TPM, PCRs, Secure Boot, VBS at a glance
+BootSeal status                      # TPM, PCRs, Secure Boot, VBS, baseline, installation state
+BootSeal uninstall                   # remove the scheduled tasks
 ```
 
 Exit codes for automation: `0` clean, `1` needs review, `2` tamper suspected, `3` error.
 
-Run at every boot, before the user launches anything:
+`install` registers two scheduled tasks: **BootSeal** (ONSTART, SYSTEM) runs `verify` right after boot - before the user launches anything - and **BootSeal Alert** (ONLOGON, your user) surfaces a desktop dialog for any unacknowledged critical verdict (the gate itself has no desktop session; criticals also land in the Application event log).
 
-```powershell
-schtasks /create /tn BootSeal /sc onstart /ru SYSTEM /tr "C:\path\BootSeal.Cli.exe verify"
-```
+`baseline` is guarded: it shows exactly what it is about to trust (Secure Boot state, VBS, ESP file count, dbx signatures, any anomaly warnings) and asks you to type `TRUST` - or pass `--yes` explicitly in automation. Blessing an already-compromised machine is the one mistake this tool cannot recover from.
 
-The baseline digest is printed at creation - **record it somewhere off-machine**. The append-only history cross-checks digests, so a silently rewritten baseline contradicts its own trail; only a conscious `baseline --force --reason "..."` replaces it.
+## Anomaly scanning (works before any baseline exists)
+
+`verify` and `scan` both run baseline-free heuristics over the boot partitions - patterns that look wrong on *any* machine:
+
+- **ESP inventory** - unknown `\EFI\` folders, homoglyph paths (Cyrillic `о` in "microsoft"), typosquat names (`botmgfw.efi`), scripts/autorun where nothing should execute, multi-MB stash files
+- **PE structure** - writable**+**executable sections in boot binaries (no legitimate Windows boot component has them), unsigned PEs inside `\EFI\Microsoft\`
+- **GPT geometry** - inflated MSR (stock is 16 MB; bigger is a known payload stash), unallocated gaps between partitions, unknown partition type GUIDs, duplicate ESPs
+- **WinRE plausibility** - a tiny `winre.wim` (stock: hundreds of MB) is a replaced image
+- **BCD semantics** (best-effort, keys are localized) - `testsigning`/`nointegritychecks` load options, hypervisor launch off, recovery disabled
 
 ## What it checks, in detail
 

@@ -11,7 +11,7 @@ namespace BootSeal.Cli;
 /// </summary>
 public static class Program
 {
-    private const string ToolVersion = "BootSeal 2026.11.17.1";
+    private const string ToolVersion = "BootSeal 2026.11.17.2";
 
     public static int Main(string[] args)
     {
@@ -23,6 +23,10 @@ public static class Program
             {
                 "baseline" => RunBaseline(args),
                 "verify" => RunVerify(),
+                "scan" => RunScan(),
+                "install" => RunInstall(),
+                "uninstall" => RunUninstall(),
+                "alert" => RunAlert(),
                 "report" => RunReport(args),
                 "dbx-check" => RunDbxCheck(),
                 "status" => RunStatus(),
@@ -72,6 +76,35 @@ public static class Program
             Uefi: bundle.Uefi,
             DeviceGuard: bundle.DeviceGuard);
 
+        // Guarded adoption: a baseline recorded on an already-compromised machine blesses the
+        // compromise. Make the user consciously accept what is being trusted - unless they
+        // passed --yes, or the run is non-interactive (scheduled/service contexts).
+        var preCheck = AnomalyRules.ScanAll(bundle);
+        if (!args.Contains("--yes"))
+        {
+            Console.WriteLine();
+            Console.WriteLine("About to trust this machine's CURRENT boot state:");
+            Console.WriteLine($"  Secure Boot:   {Format(manifest.Uefi?.SecureBoot)}   Setup Mode: {Format(manifest.Uefi?.SetupMode)}");
+            Console.WriteLine($"  VBS:           {(manifest.DeviceGuard?.VbsStatus == 2 ? "running" : manifest.DeviceGuard?.VbsStatus.ToString() ?? "n/a")}");
+            Console.WriteLine($"  ESP files:     {manifest.EspFiles.Count}");
+            Console.WriteLine($"  WinRE:         {manifest.WinRe?.Status ?? "n/a"}   dbx sigs: {manifest.Uefi?.DbxCount.ToString() ?? "n/a"}");
+            foreach (var f in preCheck.Where(f => f.Severity >= Severity.Warning))
+                Console.WriteLine($"  anomaly:       [{f.Severity.ToString().ToLowerInvariant()}] {f.Detail}");
+
+            if (Console.IsInputRedirected)
+            {
+                Console.Error.WriteLine("Non-interactive session: pass --yes to accept the current state explicitly.");
+                return 1;
+            }
+            Console.Write("Confirm this machine is healthy and should be trusted - type TRUST (or --yes to skip): ");
+            var answer = Console.ReadLine();
+            if (answer is null || !answer.Trim().Equals("TRUST", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine("Baseline not created.");
+                return 1;
+            }
+        }
+
         store.Save(manifest);
         string digest = store.CurrentBaselineDigest;
 
@@ -113,6 +146,9 @@ public static class Program
         if (baseline is not null)
             store.AppendHistory(verdict, bundle.BootKey, store.CurrentBaselineDigest);
 
+        if (verdict.Severity == Severity.Critical)
+            Alerts.Raise($"{verdict.Kind}: {verdict.Summary}");
+
         return verdict.Severity switch
         {
             Severity.Critical => 2,
@@ -120,6 +156,93 @@ public static class Program
             _ => 0,
         };
     }
+
+    // ---------------------------------------------------------------- scan
+
+    private static int RunScan()
+    {
+        ProcessUtil.RequireElevation("scan the boot partitions for anomaly patterns");
+
+        Console.WriteLine("Capturing boot evidence for pattern scan...");
+        var bundle = CaptureBundle();
+        var findings = AnomalyRules.ScanAll(bundle);
+
+        Console.WriteLine();
+        Console.WriteLine($"ESP files: {bundle.EspFiles.Count}   PE inspections: {bundle.EspInspections.Count(i => i.Inspection.IsPe)}   " +
+                          $"Partitions: {bundle.Gpt?.Partitions.Count.ToString() ?? "n/a"}   WinRE: {bundle.WinRe?.Status ?? "n/a"}");
+        Console.WriteLine();
+
+        if (findings.Count == 0)
+        {
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine("OK - no anomaly patterns detected on the boot partitions.");
+            Console.ResetColor();
+            return 0;
+        }
+
+        var critical = 0;
+        foreach (var finding in findings.OrderByDescending(f => f.Severity))
+        {
+            if (finding.Severity == Severity.Critical) critical++;
+            var prefix = finding.Severity switch
+            {
+                Severity.Critical => "!!",
+                Severity.Warning => " ?",
+                _ => "  ",
+            };
+            var color = finding.Severity switch
+            {
+                Severity.Critical => ConsoleColor.Red,
+                Severity.Warning => ConsoleColor.Yellow,
+                _ => ConsoleColor.Gray,
+            };
+            Console.ForegroundColor = color;
+            Console.WriteLine($"{prefix} [{finding.Area}] {finding.Detail}");
+            Console.ResetColor();
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"{findings.Count} finding(s): {critical} critical, {findings.Count(f => f.Severity == Severity.Warning)} warning.");
+        Console.WriteLine("These are baseline-free heuristics - they look for wrong-shaped things, not drift.");
+        return critical > 0 ? 2 : 1;
+    }
+
+    // ---------------------------------------------------------------- install / uninstall / alert
+
+    private static int RunInstall()
+    {
+        ProcessUtil.RequireElevation("register the BootSeal scheduled tasks");
+
+        var self = Environment.ProcessPath
+            ?? throw new InvalidOperationException("Cannot resolve this executable's path - install from the published BootSeal.exe.");
+
+        Console.WriteLine("Registering scheduled tasks...");
+        if (!ScheduledTasks.CreateBoth(self))
+        {
+            Console.Error.WriteLine("One or more tasks failed to register (see above). Nothing was auto-undone; use `uninstall` to clean up.");
+            return 1;
+        }
+
+        var (gate, alert) = ScheduledTasks.QueryBoth();
+        Console.WriteLine($"  {ScheduledTasks.GateTaskName}:       {(gate ? "registered - verify runs at every boot as SYSTEM" : "MISSING")}");
+        Console.WriteLine($"  {ScheduledTasks.AlertTaskName}:  {(alert ? "registered - critical alerts surface at logon" : "MISSING")}");
+
+        var store = new JsonBaselineStore();
+        if (store.Load() is null)
+            Console.WriteLine("No baseline yet - run `BootSeal baseline` once this machine is confirmed healthy.");
+        return gate && alert ? 0 : 1;
+    }
+
+    private static int RunUninstall()
+    {
+        ProcessUtil.RequireElevation("remove the BootSeal scheduled tasks");
+        ScheduledTasks.DeleteBoth();
+        Console.WriteLine("Scheduled tasks removed. Baseline and history were left in place; delete " +
+                          "them manually if you want a clean slate.");
+        return 0;
+    }
+
+    private static int RunAlert() => Alerts.ShowPending();
 
     // ---------------------------------------------------------------- report
 
@@ -263,6 +386,8 @@ public static class Program
         var store = new JsonBaselineStore();
         var baseline = store.Load(out _, out _);
         Console.WriteLine($"Baseline:        {(baseline is null ? "none - run `BootSeal baseline`" : $"created {baseline.CreatedUtc:u}, digest {store.CurrentBaselineDigest[..16]}...")}");
+        var (gate, alertTask) = ScheduledTasks.QueryBoth();
+        Console.WriteLine($"Installed:       {(gate ? "gate task on" : "gate task off")}, {(alertTask ? "alert task on" : "alert task off")} - `install` to register");
         return 0;
     }
 
@@ -335,11 +460,15 @@ public static class Program
         Console.WriteLine("""
             BootSeal - TPM-anchored boot-chain and partition tamper detection for Windows
 
-              BootSeal baseline [--force --reason "why"]   create (or consciously replace) the trusted reference
+              BootSeal install                            register boot-time gate + logon alert as scheduled tasks
+              BootSeal baseline [--yes] [--force --reason] create (or consciously replace) the trusted reference
               BootSeal verify                             check partitions against the baseline and this boot's measurements
+              BootSeal scan                               baseline-free anomaly patterns on the boot partitions
               BootSeal report [--last N]                  show recent verdict history
               BootSeal dbx-check                          Secure Boot revocation status + bootloader brick-safety
-              BootSeal status                             quick state: TPM, PCRs, Secure Boot, VBS, baseline
+              BootSeal status                             quick state: TPM, PCRs, Secure Boot, VBS, baseline, installation
+              BootSeal uninstall                          remove the scheduled tasks
+              BootSeal alert                              show any unacknowledged critical alert (logon task runs this)
 
             Exit codes: 0 clean, 1 needs review, 2 tamper suspected, 3 error.
             All commands that touch the ESP, the TPM, or the partition table need an elevated terminal.

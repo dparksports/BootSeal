@@ -37,7 +37,7 @@ public class VerdictEngineTests
         new(true, false, ["THUMB1"], 210, Sha("dbx-blob"), Sha("db-blob"));
 
     private static readonly BcdAudit BcdState = new(Sha("bcd-store"), new Dictionary<string, string>());
-    private static readonly WinReAudit WinReState = new("Enabled", "loc", Sha("winre"), 500, Sha("reagent"));
+    private static readonly WinReAudit WinReState = new("Enabled", "loc", Sha("winre"), 500_000_000, Sha("reagent"));
     private static readonly GptLayout GptState = new(Sha("gpt"), [new GptPartition(1, 2048, 4095, "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "EFI system partition")]);
     private static readonly DeviceGuardState GuardState = new(2, ["HVCI (Memory Integrity)"]);
 
@@ -51,8 +51,9 @@ public class VerdictEngineTests
     private static EvidenceBundle Evidence(
         IReadOnlyList<TcgFileDigest>? tcg = null, FileRecord[]? esp = null, PcrBank? pcrs = null,
         bool tpmAvailable = true, BcdAudit? bcd = null, WinReAudit? winre = null, GptLayout? gpt = null,
-        UefiPolicyState? uefi = null, DeviceGuardState? dg = null) => new(
-        "boot2", DateTime.UtcNow, esp ?? DefaultEsp(), tcg ?? TcgClean(), pcrs ?? Pcrs(0),
+        UefiPolicyState? uefi = null, DeviceGuardState? dg = null,
+        IReadOnlyList<EspFileInspection>? inspections = null) => new(
+        "boot2", DateTime.UtcNow, esp ?? DefaultEsp(), inspections ?? [], tcg ?? TcgClean(), pcrs ?? Pcrs(0),
         tpmAvailable, bcd ?? BcdState, winre ?? WinReState, gpt ?? GptState, uefi ?? UefiState,
         dg ?? GuardState, 0, Array.Empty<string>());
 
@@ -61,6 +62,32 @@ public class VerdictEngineTests
     {
         var verdict = VerdictEngine.Evaluate(null, Evidence());
         Assert.Equal(VerdictKind.BaselineMissing, verdict.Kind);
+    }
+
+    [Fact]
+    public void NoBaselineWithCriticalAnomaly_ReturnsAnomalyDetected()
+    {
+        // Writable+executable section in a boot binary - a critical pattern that needs no baseline.
+        var inspections = new[]
+        {
+            new EspFileInspection("efi\\microsoft\\boot\\bootmgfw.efi",
+                new PeInspection(true, true, true, 4, 0x1000)),
+        };
+        var verdict = VerdictEngine.Evaluate(null, Evidence(inspections: inspections));
+        Assert.Equal(VerdictKind.AnomalyDetected, verdict.Kind);
+        Assert.Equal(Severity.Critical, verdict.Severity);
+    }
+
+    [Fact]
+    public void CleanBaselineWithCriticalAnomaly_ReturnsAnomalyDetected()
+    {
+        var inspections = new[]
+        {
+            new EspFileInspection("efi\\microsoft\\boot\\bootmgfw.efi",
+                new PeInspection(true, true, true, 4, 0x1000)),
+        };
+        var verdict = VerdictEngine.Evaluate(Baseline(), Evidence(inspections: inspections));
+        Assert.Equal(VerdictKind.AnomalyDetected, verdict.Kind);
     }
 
     [Fact]

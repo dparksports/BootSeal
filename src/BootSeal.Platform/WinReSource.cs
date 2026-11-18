@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using BootSeal.Core;
 
 namespace BootSeal.Platform;
@@ -17,8 +18,11 @@ public sealed partial class WinReSource : IWinReSource
         // partition requires it, so we degrade gracefully instead of throwing.
         var output = ProcessUtil.RunOrThrow("reagentc.exe", "/info", "Query WinRE status");
 
+        // Status word is localized on non-English systems; when the regex misses we fall
+        // back to "Unknown", which the engine tolerates. The location, by contrast, is
+        // extracted locale-free from ReAgent.xml (structured XML) with reagentc as fallback.
         var status = StatusRegex().Match(output) is { Success: true } m ? m.Groups[1].Value : "Unknown";
-        var location = LocationRegex().Match(output) is { Success: true } loc ? loc.Groups[1].Value.Trim() : null;
+        var location = ReAgentXmlLocation() ?? (LocationRegex().Match(output) is { Success: true } loc ? loc.Groups[1].Value.Trim() : null);
 
         string? imageHash = null;
         long? imageSize = null;
@@ -72,6 +76,30 @@ public sealed partial class WinReSource : IWinReSource
 
         var localDir = location.TrimEnd('\\');
         return HashFile(Path.Combine(localDir, "winre.wim"));
+    }
+
+    /// <summary>
+    /// Locale-free WinRE location from ReAgent.xml (structured XML, no localized text) -
+    /// primary source; the reagentc text parse stays as fallback.
+    /// </summary>
+    private static string? ReAgentXmlLocation()
+    {
+        try
+        {
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"Recovery\ReAgent.xml");
+            if (!File.Exists(path)) return null;
+
+            var doc = XDocument.Load(path);
+            var candidate = doc.Descendants()
+                .Select(e => e.Value)
+                .Concat(doc.Descendants().Attributes().Select(a => a.Value))
+                .FirstOrDefault(v => v.Contains("WindowsRE", StringComparison.OrdinalIgnoreCase) && v.Contains('\\'));
+            return candidate is null ? null : candidate.TrimEnd('\\');
+        }
+        catch
+        {
+            return null; // malformed or missing XML: fall back to reagentc text
+        }
     }
 
     private static (string Hash, long Size) HashFile(string path)

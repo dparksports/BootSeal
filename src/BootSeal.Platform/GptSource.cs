@@ -59,7 +59,7 @@ public sealed class GptSource : IGptSource
         }
 
         string layoutHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString())));
-        return new GptLayout(layoutHash, partitions);
+        return new GptLayout(layoutHash, partitions, sectorSize);
     }
 
     private static int ResolveBootDisk()

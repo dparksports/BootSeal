@@ -17,4 +17,6 @@ public static class GptPartitionTypes
 
     public static string Describe(string typeGuid) =>
         Map.TryGetValue(typeGuid, out var name) ? name : "Other";
+
+    public static bool IsKnown(string typeGuid) => Map.ContainsKey(typeGuid);
 }

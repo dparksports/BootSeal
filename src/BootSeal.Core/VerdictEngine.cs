@@ -12,12 +12,20 @@ public static class VerdictEngine
 {
     public static Verdict Evaluate(BaselineManifest? baseline, EvidenceBundle now)
     {
-        if (baseline is null)
-            return new Verdict(VerdictKind.BaselineMissing, Severity.Info,
-                "No baseline exists yet. Run `BootSeal baseline` on a machine you trust to create one.",
-                Array.Empty<Finding>());
+        // Baseline-free anomaly heuristics run always - they work even before a baseline exists.
+        var anomalyFindings = AnomalyRules.ScanAll(now);
+        var criticalAnomaly = anomalyFindings.Any(f => f.Severity == Severity.Critical);
 
-        var findings = new List<Finding>();
+        if (baseline is null)
+            return criticalAnomaly
+                ? new Verdict(VerdictKind.AnomalyDetected, Severity.Critical,
+                    "Critical partition anomalies detected (no baseline yet - run `BootSeal baseline` once the machine is confirmed healthy).",
+                    anomalyFindings)
+                : new Verdict(VerdictKind.BaselineMissing, Severity.Info,
+                    "No baseline exists yet. Run `BootSeal baseline` on a machine you trust to create one.",
+                    anomalyFindings);
+
+        var findings = new List<Finding>(anomalyFindings);
         foreach (var err in now.ProbeErrors)
             findings.Add(new Finding("probe", err, Severity.Info));
 
@@ -203,6 +211,11 @@ public static class VerdictEngine
         if (policyExplainsDrift)
             return new Verdict(VerdictKind.PolicyChanged, Severity.Warning,
                 "Secure Boot policy changed since baseline. Verify against Windows update history, then rebase.", findings);
+
+        // 7) Baseline checks pass, but pattern-based anomalies exist (they are already in findings).
+        if (criticalAnomaly)
+            return new Verdict(VerdictKind.AnomalyDetected, Severity.Critical,
+                "Baseline comparisons pass, but baseline-free anomaly patterns were detected.", findings);
 
         return new Verdict(VerdictKind.Clean, Severity.Info,
             "Boot chain matches baseline; ESP files match their boot-time measurements.", findings);

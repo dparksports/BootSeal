@@ -47,7 +47,8 @@ public sealed record WinReAudit(
 
 public sealed record GptPartition(int Index, ulong FirstLba, ulong LastLba, string TypeGuid, string Name);
 
-public sealed record GptLayout(string LayoutSha256, IReadOnlyList<GptPartition> Partitions);
+/// <param name="SectorSize">Defaults to 512 so baselines captured before the field existed still deserialize.</param>
+public sealed record GptLayout(string LayoutSha256, IReadOnlyList<GptPartition> Partitions, int SectorSize = 512);
 
 public sealed record UefiPolicyState(
     bool? SecureBoot,
@@ -66,6 +67,7 @@ public sealed record EvidenceBundle(
     string BootKey,
     DateTime CapturedUtc,
     IReadOnlyList<FileRecord> EspFiles,
+    IReadOnlyList<EspFileInspection> EspInspections,
     IReadOnlyList<TcgFileDigest> BootMeasuredFiles,
     PcrBank? Pcrs,
     bool TpmAvailable,
@@ -110,6 +112,8 @@ public enum VerdictKind
     PolicyChanged,
     /// <summary>Secure Boot turned off or firmware entered Setup Mode - red alert.</summary>
     PolicyRegression,
+    /// <summary>Baseline-free anomaly pattern detected (partition geometry, PE structure, lookalike names, ...).</summary>
+    AnomalyDetected,
     /// <summary>TPM evidence unavailable, so the boot-time comparisons could not run.</summary>
     Inconclusive,
 }

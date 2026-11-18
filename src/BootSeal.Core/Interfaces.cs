@@ -6,6 +6,14 @@ public interface IEspFileSource
     IReadOnlyList<FileRecord> Snapshot();
 }
 
+/// <summary>Snapshot plus per-file PE-structure inspection, captured in a single ESP mount.</summary>
+public sealed record EspSnapshotResult(IReadOnlyList<FileRecord> Files, IReadOnlyList<EspFileInspection> Inspections);
+
+public interface IEspDeepSource
+{
+    EspSnapshotResult Capture();
+}
+
 /// <summary>Boot-time evidence from the TPM: PCR values and the per-file digests the boot chain measured into the TCG log.</summary>
 public interface ITpmEvidenceSource
 {

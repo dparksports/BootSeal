@@ -1,3 +1,14 @@
+## 2026.11.17.2
+
+- **`install` / `uninstall`** - one command registers the boot-time gate (ONSTART, SYSTEM) and the logon alert task; no more hand-written `schtasks` lines.
+- **`scan`** - baseline-free anomaly patterns on the boot partitions: unknown EFI folders, homoglyph and typosquat names, scripts where nothing should execute, writable+executable PE sections in boot binaries, inflated MSR, unallocated gaps, unknown partition GUIDs, tiny winre.wim, testsigning load options. The same heuristics run inside every `verify` and even before any baseline exists (new `AnomalyDetected` verdict).
+- **Guided baseline** - `baseline` shows exactly what it is about to trust and asks you to type `TRUST` (`--yes` for automation) so an already-compromised machine is never blessed silently.
+- **Alerting** - critical verdicts land in the Application event log and as a desktop dialog at next logon via the alert task.
+- **Locale-free WinRE location** - ReAgent.xml is parsed before the (English-only) `reagentc` text; WinRE detection degrades gracefully on non-English systems.
+- GPT layout now records sector size for accurate gap math; 63 fixture tests (up from 36) gate all of the above.
+
+## 2026.11.17.1
+
 First release of BootSeal.
 
 **What it answers, at every boot:**
@@ -15,7 +26,7 @@ BootSeal.exe status                  # TPM, PCRs, Secure Boot, VBS at a glance
 BootSeal.exe baseline                # once, on a machine you trust; record the printed digest off-machine
 BootSeal.exe verify                  # after every boot (exit 2 = tamper suspected)
 BootSeal.exe dbx-check               # BlackLotus revocation status + bootloader brick-safety
-schtasks /create /tn BootSeal /sc onstart /ru SYSTEM /tr "C:\path\BootSeal.exe verify"
+BootSeal.exe install                 # register the boot-time gate + logon alert
 ```
 
 **Verdicts:** Clean · TamperedSinceBoot (critical) · BootChainChanged (review) · FirmwareChanged (critical - the LoJax signature) · BaselineDrift · PolicyChanged (review) · PolicyRegression (critical - Secure Boot off / Setup Mode) · Inconclusive.

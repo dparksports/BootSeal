@@ -145,7 +145,7 @@ public static class EvidenceCapturer
     public static EvidenceBundle Capture(
         IBootAnchor anchor,
         ITpmEvidenceSource tpm,
-        IEspFileSource esp,
+        IEspDeepSource esp,
         IBcdSource? bcd = null,
         IWinReSource? winre = null,
         IGptSource? gpt = null,
@@ -167,7 +167,10 @@ public static class EvidenceCapturer
             measured = SafeRef(() => tpm.ReadBootMeasuredFiles(), errors, "TCG event log") ?? Array.Empty<TcgFileDigest>();
         }
 
-        var espFiles = SafeRef(() => esp.Snapshot(), errors, "EFI System Partition") ?? Array.Empty<FileRecord>();
+        var espResult = SafeRef(() => esp.Capture(), errors, "EFI System Partition");
+        var espFiles = espResult?.Files ?? Array.Empty<FileRecord>();
+        var espInspections = espResult?.Inspections ?? Array.Empty<EspFileInspection>();
+
         var bcdAudit = bcd is null ? null : SafeRef(() => bcd.Capture(), errors, "BCD store");
         var winreAudit = winre is null ? null : SafeRef(() => winre.Capture(), errors, "WinRE");
         var gptLayout = gpt is null ? null : SafeRef(() => gpt.Capture(), errors, "GPT layout");
@@ -175,7 +178,7 @@ public static class EvidenceCapturer
         var guard = deviceGuard is null ? null : SafeRef(() => deviceGuard.Capture(), errors, "Device Guard (VBS)");
         var bitLockerCount = bitLocker is null ? 0 : SafeInt(() => bitLocker.CountEventsSinceBoot(), errors, "BitLocker event log");
 
-        return new EvidenceBundle(bootKey, capturedUtc, espFiles, measured, pcrs,
+        return new EvidenceBundle(bootKey, capturedUtc, espFiles, espInspections, measured, pcrs,
             tpmAvailable, bcdAudit, winreAudit, gptLayout, uefiPolicy, guard, bitLockerCount, errors);
     }
 
