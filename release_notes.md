@@ -1,3 +1,11 @@
+## 2026.11.17.4
+
+- **Windows Update correlation** - servicing context (KB ids + build revision, both locale-free) is captured with every verify and recorded in the baseline: `BootChainChanged` now says "`updates KB5034441, KB5025885 - rebase if you recognize them`" vs "`no Windows updates in 14 days - UNEXPLAINED`".
+- **Enablement guidance** - detection regressions carry the fix: Secure Boot off → firmware path to re-enable; Setup Mode → restore factory keys; VBS off → Memory Integrity settings; WinRE disabled → `reagentc /enable`.
+- **KB5025885 enforcement status** - `dbx-check` now shows the full BlackLotus-hardening picture: revocation presence, SKUSiPolicy.p7b staging, the AvailableUpdates bitmask, and HVCI running - with an explicit "hardened / not hardened yet" verdict.
+- **WinPE companion** - `verify --offline --store <dir>` runs the full disk-level comparison (ESP, BCD, WinRE, partitions, Secure Boot policy, anomaly patterns) from outside the running OS - the one context a kernel-level attacker cannot influence. WinPE is auto-detected and hinted; `--store` points at a basline copied to the USB.
+- 75 fixture tests (up from 66) gate the new verdict paths.
+
 ## 2026.11.17.3
 
 - **TPM-signed baseline** - manifests are signed by a TPM-resident key (Microsoft Platform Crypto Provider, PKCS#1 SHA-256); every load verifies the signature in software against the exported public key. Baseline rewrites by anything that cannot call your TPM now fail as `BaselineTampered`.

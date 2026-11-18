@@ -8,8 +8,12 @@
     <LangVersion>latest</LangVersion>
     <AssemblyTitle>BootSeal</AssemblyTitle>
     <Description>TPM-anchored boot-chain and partition tamper detection for Windows</Description>
-    <Version>2026.11.17.3</Version>
+    <Version>2026.11.17.4</Version>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Win32.Registry" Version="5.0.0" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\BootSeal.Core\BootSeal.Core.csproj" />

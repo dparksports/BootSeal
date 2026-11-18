@@ -61,6 +61,20 @@ The digest and key fingerprint printed at creation - **record both off-machine**
 2. **Hash-chained history** - each verdict entry commits to its predecessor, and the genesis entry anchors the creation-time digest. Edits, deletions, reordering, or silent baseline replacement break the chain.
 3. **Out-of-band attestation** - `BootSeal attest` prints the digest, key fingerprint, creation anchor, current PCRs, and chain head; `verify --attest <fingerprint>` fails hard when the signing key differs from your recorded copy. This offline comparison is the only check a kernel-level adversary (who can call the local TPM too) cannot forge.
 
+### Update correlation and guidance
+
+Boot-file drift right after Windows updates is the *boring* shape; the same drift with no servicing activity is not. Every verify pulls the servicing context (KB ids from `Win32_QuickFixEngineering`, plus the build revision from the registry - both locale-free, and the UBR is recorded in the baseline), so verdicts tell you which world you are in: "`BootChainChanged` ... updates KB5034441, KB5025885 - if you recognize these, rebase" vs "`BootChainChanged` ... **UNEXPLAINED**". Detection regressions also carry the fix: Secure Boot off → the exact firmware path to re-enable it; WinRE disabled → `reagentc /enable`; VBS off → Memory Integrity settings.
+
+### WinPE companion (external verification)
+
+Boot a WinPE USB, run the same exe against the disk from *outside* the running OS - the one context a kernel-level attacker cannot influence:
+
+```text
+X:\> BootSeal.exe verify --offline --store D:\BootSeal
+```
+
+`--store` points at the directory holding your baseline (copy it to the USB first), and `--offline` says "I know there is no TPM/TCG here - judge the disk state" (WinPE is detected automatically and hinted). Full disk comparisons still run: ESP contents, BCD store, winre.wim, partition layout, Secure Boot policy, plus every anomaly pattern.
+
 ## Anomaly scanning (works before any baseline exists)
 
 `verify` and `scan` both run baseline-free heuristics over the boot partitions - patterns that look wrong on *any* machine:

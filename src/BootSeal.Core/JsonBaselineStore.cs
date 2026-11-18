@@ -291,7 +291,9 @@ public static class EvidenceCapturer
         IGptSource? gpt = null,
         IUefiPolicySource? uefi = null,
         IDeviceGuardSource? deviceGuard = null,
-        IBitLockerProbe? bitLocker = null)
+        IBitLockerProbe? bitLocker = null,
+        IServicingProbe? servicing = null,
+        bool offlineContext = false)
     {
         var errors = new List<string>();
 
@@ -317,9 +319,14 @@ public static class EvidenceCapturer
         var uefiPolicy = uefi is null ? null : SafeRef(() => uefi.Capture(), errors, "UEFI Secure Boot variables");
         var guard = deviceGuard is null ? null : SafeRef(() => deviceGuard.Capture(), errors, "Device Guard (VBS)");
         var bitLockerCount = bitLocker is null ? 0 : SafeInt(() => bitLocker.CountEventsSinceBoot(), errors, "BitLocker event log");
+        var recentUpdates = servicing is null
+            ? Array.Empty<string>()
+            : SafeRef(() => servicing.RecentKbIds(14), errors, "Windows Update history") ?? Array.Empty<string>();
+        var ubr = servicing is null ? null : SafeNullableInt(() => servicing.CurrentUbr(), errors, "servicing level (UBR)");
 
         return new EvidenceBundle(bootKey, capturedUtc, espFiles, espInspections, measured, pcrs,
-            tpmAvailable, bcdAudit, winreAudit, gptLayout, uefiPolicy, guard, bitLockerCount, errors);
+            tpmAvailable, bcdAudit, winreAudit, gptLayout, uefiPolicy, guard, bitLockerCount, errors,
+            recentUpdates, ubr, offlineContext);
     }
 
     private static T? SafeRef<T>(Func<T> action, List<string> errors, string area) where T : class
@@ -358,6 +365,19 @@ public static class EvidenceCapturer
         {
             errors.Add($"{area}: {ex.Message}");
             return 0;
+        }
+    }
+
+    private static int? SafeNullableInt(Func<int?> action, List<string> errors, string area)
+    {
+        try
+        {
+            return action();
+        }
+        catch (Exception ex)
+        {
+            errors.Add($"{area}: {ex.Message}");
+            return null;
         }
     }
 }

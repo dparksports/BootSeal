@@ -43,19 +43,20 @@ public class VerdictEngineTests
 
     private static BaselineManifest Baseline(
         FileRecord[]? esp = null, PcrBank? pcrs = null, BcdAudit? bcd = null, WinReAudit? winre = null,
-        GptLayout? gpt = null, UefiPolicyState? uefi = null, DeviceGuardState? dg = null) => new(
+        GptLayout? gpt = null, UefiPolicyState? uefi = null, DeviceGuardState? dg = null, int ubr = 0) => new(
         1, DateTime.UtcNow, "test", "test", "boot1",
         pcrs ?? Pcrs(0), esp ?? DefaultEsp(), bcd ?? BcdState, winre ?? WinReState,
-        gpt ?? GptState, uefi ?? UefiState, dg ?? GuardState);
+        gpt ?? GptState, uefi ?? UefiState, dg ?? GuardState, null, ubr);
 
     private static EvidenceBundle Evidence(
         IReadOnlyList<TcgFileDigest>? tcg = null, FileRecord[]? esp = null, PcrBank? pcrs = null,
         bool tpmAvailable = true, BcdAudit? bcd = null, WinReAudit? winre = null, GptLayout? gpt = null,
         UefiPolicyState? uefi = null, DeviceGuardState? dg = null,
-        IReadOnlyList<EspFileInspection>? inspections = null) => new(
+        IReadOnlyList<EspFileInspection>? inspections = null,
+        IReadOnlyList<string>? recentUpdates = null, int? ubr = null, bool offlineContext = false) => new(
         "boot2", DateTime.UtcNow, esp ?? DefaultEsp(), inspections ?? [], tcg ?? TcgClean(), pcrs ?? Pcrs(0),
         tpmAvailable, bcd ?? BcdState, winre ?? WinReState, gpt ?? GptState, uefi ?? UefiState,
-        dg ?? GuardState, 0, Array.Empty<string>());
+        dg ?? GuardState, 0, Array.Empty<string>(), recentUpdates ?? [], ubr, offlineContext);
 
     [Fact]
     public void NoBaseline_ReturnsBaselineMissing()
@@ -238,5 +239,107 @@ public class VerdictEngineTests
         var verdict = VerdictEngine.Evaluate(Baseline(), Evidence(dg: dg));
         Assert.Equal(VerdictKind.Clean, verdict.Kind); // VBS alone does not flip the kind
         Assert.Contains(verdict.Findings, f => f.Area == "vbs" && f.Severity == Severity.Warning);
+    }
+
+    // ---------------------------------------------------------------- tier 3: servicing correlation, guidance, offline
+
+    private static (PcrBank Pcrs, TcgFileDigest[] Tcg, FileRecord[] Esp) UpdateShapedDrift(string bootmgrHash)
+    {
+        var pcrs = new PcrBank(Enumerable.Range(0, 8).ToDictionary(i => i, i => Sha($"pcr{i}-updated")));
+        var esp = new[] { new FileRecord("efi\\microsoft\\boot\\bootmgfw.efi", 100, bootmgrHash),
+                          new FileRecord("efi\\microsoft\\boot\\bcd", 10, H2) };
+        var tcg = new[] { new TcgFileDigest("efi\\microsoft\\boot\\bootmgfw.efi", bootmgrHash, 4, TcgLogParser.EvEfiBootServicesApplication),
+                          new TcgFileDigest("efi\\microsoft\\boot\\bcd", H2, 5, TcgLogParser.EvEfiBootServicesApplication) };
+        return (pcrs, tcg, esp);
+    }
+
+    [Fact]
+    public void BootChainChanged_AfterRecentUpdates_SummaryNamesKbs()
+    {
+        var (pcrs, tcg, esp) = UpdateShapedDrift(H3);
+        var verdict = VerdictEngine.Evaluate(
+            Baseline(), Evidence(tcg: tcg, esp: esp, pcrs: pcrs, recentUpdates: ["KB5034441", "KB5025885"]));
+        Assert.Equal(VerdictKind.BootChainChanged, verdict.Kind);
+        Assert.Contains("KB5034441", verdict.Summary);
+    }
+
+    [Fact]
+    public void BootChainChanged_WithNoUpdates_IsMarkedUnexplained()
+    {
+        var (pcrs, tcg, esp) = UpdateShapedDrift(H3);
+        var verdict = VerdictEngine.Evaluate(
+            Baseline(), Evidence(tcg: tcg, esp: esp, pcrs: pcrs, recentUpdates: []));
+        Assert.Equal(VerdictKind.BootChainChanged, verdict.Kind);
+        Assert.Contains("UNEXPLAINED", verdict.Summary);
+    }
+
+    [Fact]
+    public void UbrChange_IsReported()
+    {
+        var verdict = VerdictEngine.Evaluate(Baseline(ubr: 1000), Evidence(ubr: 1234));
+        Assert.Contains(verdict.Findings, f => f.Area == "servicing" && f.Detail.Contains("1000 -> 1234"));
+    }
+
+    [Fact]
+    public void SecureBootRegression_CarriesEnablementGuidance()
+    {
+        var uefi = UefiState with { SecureBoot = false };
+        var verdict = VerdictEngine.Evaluate(Baseline(), Evidence(uefi: uefi));
+        Assert.Contains(verdict.Findings, f => f.Area == "secureboot" && f.Detail.Contains("FIX:"));
+    }
+
+    [Fact]
+    public void OfflineCleanDisk_IsCleanVerdict()
+    {
+        // WinPE companion: TPM unavailable, --offline set, disk matches baseline -> clean result.
+        var verdict = VerdictEngine.Evaluate(
+            Baseline(), Evidence(tpmAvailable: false, pcrs: null, offlineContext: true));
+        Assert.Equal(VerdictKind.Clean, verdict.Kind);
+        Assert.Contains(verdict.Findings, f => f.Area == "offline");
+    }
+
+    [Fact]
+    public void OfflineDriftedDisk_IsBaselineDrift()
+    {
+        var esp = DefaultEsp().Append(new FileRecord("efi\\evil.sys", 5, H3)).ToArray();
+        var verdict = VerdictEngine.Evaluate(
+            Baseline(), Evidence(esp: esp, tpmAvailable: false, pcrs: null, offlineContext: true));
+        Assert.Equal(VerdictKind.BaselineDrift, verdict.Kind);
+        Assert.Equal(Severity.Critical, verdict.Severity);
+    }
+
+    [Fact]
+    public void OfflineCleanDiskWithCriticalAnomaly_IsAnomalyDetected()
+    {
+        var inspections = new[]
+        {
+            new EspFileInspection("efi\\microsoft\\boot\\bootmgfw.efi",
+                new PeInspection(true, true, true, 4, 0x1000)),
+        };
+        var verdict = VerdictEngine.Evaluate(
+            Baseline(), Evidence(tpmAvailable: false, pcrs: null, offlineContext: true, inspections: inspections));
+        Assert.Equal(VerdictKind.AnomalyDetected, verdict.Kind);
+    }
+
+    [Fact]
+    public void IntegrityFailure_IsBaselineTampered()
+    {
+        var integrity = new BaselineIntegrity(
+            SignaturePresent: true, SignatureValid: false, KeyFingerprint: "FP",
+            ChainValid: true, ChainBreakIndex: null, GenesisMatchesBaseline: true);
+        var verdict = VerdictEngine.Evaluate(Baseline(), Evidence(), integrity);
+        Assert.Equal(VerdictKind.BaselineTampered, verdict.Kind);
+        Assert.Equal(Severity.Critical, verdict.Severity);
+    }
+
+    [Fact]
+    public void BrokenChain_IsBaselineTampered()
+    {
+        var integrity = new BaselineIntegrity(
+            SignaturePresent: true, SignatureValid: true, KeyFingerprint: "FP",
+            ChainValid: false, ChainBreakIndex: 2, GenesisMatchesBaseline: true);
+        var verdict = VerdictEngine.Evaluate(Baseline(), Evidence(), integrity);
+        Assert.Equal(VerdictKind.BaselineTampered, verdict.Kind);
+        Assert.Contains("entry 2", verdict.Summary);
     }
 }

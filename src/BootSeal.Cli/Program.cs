@@ -2,6 +2,7 @@ using System.Text.Json;
 using BootSeal.Core;
 using BootSeal.Platform;
 using BootSeal.Tpm;
+using Microsoft.Win32;
 
 namespace BootSeal.Cli;
 
@@ -11,7 +12,7 @@ namespace BootSeal.Cli;
 /// </summary>
 public static class Program
 {
-    private const string ToolVersion = "BootSeal 2026.11.17.3";
+    private const string ToolVersion = "BootSeal 2026.11.17.4";
 
     public static int Main(string[] args)
     {
@@ -77,7 +78,8 @@ public static class Program
             Gpt: bundle.Gpt,
             Uefi: bundle.Uefi,
             DeviceGuard: bundle.DeviceGuard,
-            SigningKeyFingerprint: signer?.Fingerprint);
+            SigningKeyFingerprint: signer?.Fingerprint,
+            Ubr: bundle.Ubr ?? 0);
 
         // Guarded adoption: a baseline recorded on an already-compromised machine blesses the
         // compromise. Make the user consciously accept what is being trusted - unless they
@@ -135,7 +137,7 @@ public static class Program
 
     private static int RunVerify(string[] args)
     {
-        var store = new JsonBaselineStore();
+        var store = new JsonBaselineStore(ReadOption(args, "--store"));
         var baseline = store.Load(out var integrity);
         if (store.LastError is not null)
         {
@@ -144,7 +146,11 @@ public static class Program
             Console.ResetColor();
         }
 
-        var bundle = CaptureBundle();
+        var offline = args.Contains("--offline");
+        if (!offline && OfflineContext.IsWinPe())
+            Console.WriteLine("(WinPE detected - add --offline for a clean external-verification verdict)");
+
+        var bundle = CaptureBundle(offlineContext: offline);
         var verdict = VerdictEngine.Evaluate(baseline, bundle, integrity);
 
         PrintVerdict(verdict, bundle);
@@ -412,7 +418,30 @@ public static class Program
             return 2;
         }
         Console.WriteLine("  Brick-safety OK: current bootloader is not itself revoked.");
-        return blackLotusRevoked ? 0 : 1;
+
+        // KB5025885 enforcement picture: revocation is only one phase. The policy file,
+        // the servicing bitmask, and HVCI running complete the "BlackLotus-proof" state.
+        Console.WriteLine();
+        Console.WriteLine("KB5025885 (BlackLotus) enforcement status:");
+        var skuPolicyPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"SecureBoot\SKUSiPolicy.p7b");
+        var skuPresent = File.Exists(skuPolicyPath);
+        Console.WriteLine($"  SKUSiPolicy.p7b:   {(skuPresent ? "present" : "MISSING - secure-launch policy not staged")}");
+        var available = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecureBoot", "AvailableUpdates", null);
+        Console.WriteLine($"  AvailableUpdates:  {(available is int value ? $"0x{value:X} (compare against the KB5025885 phase table)" : "(unreadable)")}");
+        var guard = new DeviceGuardSource().Capture();
+        Console.WriteLine($"  HVCI:              {(guard is null ? "unknown" : guard.VbsStatus == 2 ? "running" : "NOT running")}");
+
+        if (blackLotusRevoked && skuPresent && guard is { VbsStatus: 2 })
+        {
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine("  => Revocation present, policy staged, HVCI running: BlackLotus-hardened.");
+            Console.ResetColor();
+            return 0;
+        }
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine("  => Not fully BlackLotus-hardened yet (see lines above; apply the KB5025885 phases).");
+        Console.ResetColor();
+        return 1;
     }
 
     // ---------------------------------------------------------------- status
@@ -460,7 +489,7 @@ public static class Program
 
     // ---------------------------------------------------------------- plumbing
 
-    private static EvidenceBundle CaptureBundle()
+    private static EvidenceBundle CaptureBundle(bool offlineContext = false)
     {
         return EvidenceCapturer.Capture(
             new EventLogBootAnchor(),
@@ -471,7 +500,9 @@ public static class Program
             gpt: new GptSource(),
             uefi: new UefiVarSource(),
             deviceGuard: new DeviceGuardSource(),
-            bitLocker: new BitLockerProbe());
+            bitLocker: new BitLockerProbe(),
+            servicing: new ServicingProbe(),
+            offlineContext: offlineContext);
     }
 
     private static void PrintVerdict(Verdict verdict, EvidenceBundle bundle)
@@ -533,6 +564,7 @@ public static class Program
               BootSeal scan                               baseline-free anomaly patterns on the boot partitions
               BootSeal attest                             print the out-of-band attestation block (digest, key fingerprint, PCRs)
               BootSeal verify --attest <fingerprint>      fail hard when the signing key differs from your offline copy
+              BootSeal verify --offline --store <dir>     external verification from WinPE (disk-level checks only)
               BootSeal report [--last N]                  show recent verdict history
               BootSeal dbx-check                          Secure Boot revocation status + bootloader brick-safety
               BootSeal status                             quick state: TPM, PCRs, Secure Boot, VBS, baseline, installation

@@ -77,10 +77,14 @@ public sealed record EvidenceBundle(
     UefiPolicyState? Uefi,
     DeviceGuardState? DeviceGuard,
     int BitLockerEventCountSinceBoot,
-    IReadOnlyList<string> ProbeErrors);
+    IReadOnlyList<string> ProbeErrors,
+    IReadOnlyList<string> RecentUpdates = null!,   // KB ids installed in the correlation window
+    int? Ubr = null,                               // current servicing level; null when unreadable
+    bool OfflineContext = false);                  // WinPE / --offline external verification
 
 /// <summary>The trusted reference created by an explicit `baseline` run.</summary>
 /// <param name="SigningKeyFingerprint">SHA-256 of the signing key's public blob, recorded inside the signed manifest itself.</param>
+/// <param name="Ubr">Windows servicing level (Update Build Revision) at baseline time; 0 = unknown.</param>
 public sealed record BaselineManifest(
     int SchemaVersion,
     DateTime CreatedUtc,
@@ -94,7 +98,8 @@ public sealed record BaselineManifest(
     GptLayout? Gpt,
     UefiPolicyState? Uefi,
     DeviceGuardState? DeviceGuard,
-    string? SigningKeyFingerprint = null);
+    string? SigningKeyFingerprint = null,
+    int Ubr = 0);
 
 /// <summary>Integrity state of the stored baseline + history trail, computed on every load.</summary>
 public sealed record BaselineIntegrity(

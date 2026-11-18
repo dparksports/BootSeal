@@ -29,6 +29,13 @@ public interface IUefiPolicySource { UefiPolicyState? Capture(); }
 public interface IDeviceGuardSource { DeviceGuardState? Capture(); }
 public interface IBitLockerProbe { int CountEventsSinceBoot(); }
 
+/// <summary>Windows servicing context: KB ids for update correlation, UBR for servicing-level drift.</summary>
+public interface IServicingProbe
+{
+    int? CurrentUbr();
+    IReadOnlyList<string> RecentKbIds(int days);
+}
+
 /// <summary>An anchor that changes on every real boot (not on hibernate resume), so PCR baselines can be tied to a boot session.</summary>
 public interface IBootAnchor
 {

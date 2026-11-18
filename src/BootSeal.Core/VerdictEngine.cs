@@ -89,9 +89,14 @@ public static class VerdictEngine
 
         // ---------------------------------------------------------------- policy findings (Secure Boot)
         if (secureBootOff)
-            findings.Add(new Finding("secureboot", "Secure Boot is OFF. Baseline recorded it differently - red alert.", Severity.Critical));
+            findings.Add(new Finding("secureboot",
+                "Secure Boot is OFF. Baseline recorded it differently - red alert. " +
+                "FIX: reboot into firmware setup (F2/Del at POST) and set Secure Boot to Enabled; if you dual-boot Linux, " +
+                "enroll your distro's shim key instead of leaving Secure Boot off.", Severity.Critical));
         if (setupMode)
-            findings.Add(new Finding("secureboot", "Firmware is in Setup Mode - the Secure Boot databases can now be modified by anyone with admin rights.", Severity.Critical));
+            findings.Add(new Finding("secureboot",
+                "Firmware is in Setup Mode - the Secure Boot databases can now be modified by anyone with admin rights. " +
+                "FIX: in firmware setup, use 'Restore Factory Keys' / 'Install Default Keys' to return to User Mode, then verify.", Severity.Critical));
         if (dbChanged)
             findings.Add(new Finding("policy",
                 "The db certificate list changed since baseline. Attackers enroll their own CAs into db; " +
@@ -149,7 +154,15 @@ public static class VerdictEngine
         if (now.DeviceGuard is not null && baseline.DeviceGuard is not null &&
             baseline.DeviceGuard.VbsStatus == 2 && now.DeviceGuard.VbsStatus != 2)
             findings.Add(new Finding("vbs",
-                "Virtualization-Based Security was running at baseline and is no longer running now.", Severity.Warning));
+                "Virtualization-Based Security was running at baseline and is no longer running now. " +
+                "FIX: Windows Security -> Device security -> Core isolation -> turn Memory Integrity on (or set " +
+                "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity Enabled=1) and reboot.", Severity.Warning));
+
+        // Servicing-level drift: free correlation evidence for boot-file changes.
+        var ubrChanged = now.Ubr is int nowUbr && nowUbr != 0 && baseline.Ubr != 0 && nowUbr != baseline.Ubr;
+        if (ubrChanged)
+            findings.Add(new Finding("servicing",
+                $"Windows servicing level changed since baseline (build revision {baseline.Ubr} -> {now.Ubr}).", Severity.Info));
 
         if (now.BitLockerEventCountSinceBoot > 0)
             findings.Add(new Finding("bitlocker",
@@ -188,12 +201,29 @@ public static class VerdictEngine
                 "Secure Boot policy regression detected.", findings);
 
         // 3) TPM unavailable -> boot-time comparisons can't run; report disk-level drift if any, else inconclusive.
+        //    In an explicit offline context (WinPE companion, --offline) a clean disk IS the result.
         if (!now.TpmAvailable || now.Pcrs is null)
+        {
+            if (now.OfflineContext)
+            {
+                findings.Add(new Finding("offline",
+                    "External verification context: boot-time TPM/TCG comparisons are unavailable outside the OS; " +
+                    "disk-level comparisons ran fully.", Severity.Info));
+                if (criticalDiskDrift || bootFilesChanged)
+                    return new Verdict(VerdictKind.BaselineDrift, criticalDiskDrift ? Severity.Critical : Severity.Warning,
+                        "External check: on-disk state drifted from baseline.", findings);
+                if (criticalAnomaly)
+                    return new Verdict(VerdictKind.AnomalyDetected, Severity.Critical,
+                        "External check: disk matches baseline, but baseline-free anomaly patterns were detected.", findings);
+                return new Verdict(VerdictKind.Clean, Severity.Info,
+                    "External check passed: ESP, BCD, WinRE, partitions, and Secure Boot policy all match baseline.", findings);
+            }
             return criticalDiskDrift
                 ? new Verdict(VerdictKind.BaselineDrift, Severity.Critical,
                     "TPM evidence unavailable, but critical on-disk drift was found.", findings)
                 : new Verdict(VerdictKind.Inconclusive, Severity.Warning,
                     "TPM evidence unavailable - boot-time tamper checks could not run on this machine.", findings);
+        }
 
         // 4) PCR drift.
         if (pcrDrift)
@@ -206,8 +236,9 @@ public static class VerdictEngine
                 var destructiveDrift = espAdded.Count > 0 || espRemoved.Count > 0 || gptChanged || winreChanged;
                 var severity = destructiveDrift ? Severity.Critical : Severity.Warning;
                 return new Verdict(VerdictKind.BootChainChanged, severity,
-                    "The boot chain that executed differs from baseline, and the current files match this boot's measurements " +
-                    "(so what is on disk is what booted). This is the shape of a Windows/firmware update; if you do not recognize it, treat it as a compromise.", findings);
+                    $"The boot chain that executed differs from baseline, and the current files match this boot's measurements. " +
+                    UpdateCorrelation(now),
+                    findings);
             }
             var firmwarePcrs = driftedPcrs.Any(p => p is 0 or 1 or 2 or 3 or 6);
             if (firmwarePcrs && !policyExplainsDrift)
@@ -230,7 +261,7 @@ public static class VerdictEngine
         // 6) Policy-only change.
         if (policyExplainsDrift)
             return new Verdict(VerdictKind.PolicyChanged, Severity.Warning,
-                "Secure Boot policy changed since baseline. Verify against Windows update history, then rebase.", findings);
+                $"Secure Boot policy changed since baseline. {UpdateCorrelation(now)}", findings);
 
         // 7) Baseline checks pass, but pattern-based anomalies exist (they are already in findings).
         if (criticalAnomaly)
@@ -239,6 +270,21 @@ public static class VerdictEngine
 
         return new Verdict(VerdictKind.Clean, Severity.Info,
             "Boot chain matches baseline; ESP files match their boot-time measurements.", findings);
+    }
+
+    /// <summary>
+    /// Windows Update correlation: a boot-file change right after known updates is the
+    /// boring shape; the same change with no servicing activity is the interesting one.
+    /// </summary>
+    private static string UpdateCorrelation(EvidenceBundle now)
+    {
+        var kbs = now.RecentUpdates;
+        if (now.Ubr is int ubr && ubr != 0)
+            return $"Servicing context: build revision {ubr}, {(kbs.Count > 0 ? $"updates {string.Join(", ", kbs.Take(5))}" : "no KB updates in the last 14 days")}. " +
+                   "If you recognize these updates, rebase; otherwise treat the change as unexplained.";
+        return kbs.Count > 0
+            ? $"Recent Windows updates found: {string.Join(", ", kbs.Take(5))}. If these match, rebase; otherwise treat the change as unexplained."
+            : "No Windows updates found in the last 14 days - this change is UNEXPLAINED.";
     }
 
     private static bool Same(string? a, string? b) =>
@@ -259,7 +305,7 @@ public static class VerdictEngine
     {
         if (b is null || n is null) return "WinRE state changed.";
         if (n.Status.Equals("Disabled", StringComparison.OrdinalIgnoreCase) && b.Status.Equals("Enabled", StringComparison.OrdinalIgnoreCase))
-            return "WinRE was disabled since baseline (disabling WinRE is a common anti-forensics move).";
+            return "WinRE was disabled since baseline (disabling WinRE is a common anti-forensics move). FIX: `reagentc /enable`.";
         return $"winre.wim changed ({Short(b.ImageSha256)} -> {Short(n.ImageSha256)}).";
     }
 
