@@ -80,6 +80,7 @@ public sealed record EvidenceBundle(
     IReadOnlyList<string> ProbeErrors);
 
 /// <summary>The trusted reference created by an explicit `baseline` run.</summary>
+/// <param name="SigningKeyFingerprint">SHA-256 of the signing key's public blob, recorded inside the signed manifest itself.</param>
 public sealed record BaselineManifest(
     int SchemaVersion,
     DateTime CreatedUtc,
@@ -92,7 +93,17 @@ public sealed record BaselineManifest(
     WinReAudit? WinRe,
     GptLayout? Gpt,
     UefiPolicyState? Uefi,
-    DeviceGuardState? DeviceGuard);
+    DeviceGuardState? DeviceGuard,
+    string? SigningKeyFingerprint = null);
+
+/// <summary>Integrity state of the stored baseline + history trail, computed on every load.</summary>
+public sealed record BaselineIntegrity(
+    bool SignaturePresent,          // baseline.sig + baseline.pub exist
+    bool SignatureValid,            // manifest bytes verify against the stored public key
+    string? KeyFingerprint,         // SHA-256 of the public key blob (null when unsigned)
+    bool ChainValid,                // history.jsonl hash chain is intact
+    int? ChainBreakIndex,           // first broken entry, when ChainValid is false
+    bool GenesisMatchesBaseline);   // creation-time digest still matches the stored bytes
 
 public enum VerdictKind
 {
@@ -114,6 +125,8 @@ public enum VerdictKind
     PolicyRegression,
     /// <summary>Baseline-free anomaly pattern detected (partition geometry, PE structure, lookalike names, ...).</summary>
     AnomalyDetected,
+    /// <summary>The stored baseline or its history trail was rewritten outside a conscious rebase.</summary>
+    BaselineTampered,
     /// <summary>TPM evidence unavailable, so the boot-time comparisons could not run.</summary>
     Inconclusive,
 }

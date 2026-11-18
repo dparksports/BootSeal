@@ -6,12 +6,17 @@ using System.Text.Json.Serialization;
 namespace BootSeal.Core;
 
 /// <summary>
-/// File-backed baseline store: baseline.json under %ProgramData%\BootSeal, plus an
-/// append-only history.jsonl that records every verify result together with the digest
-/// of the baseline that was checked. The digest cross-check makes silent baseline
-/// rewrites visible (a rewritten baseline contradicts the history trail); the digest
-/// is also printed at creation so it can be recorded offline. Roadmap: sign the
-/// baseline with a TPM-resident NCrypt key so rewrites fail verification outright.
+/// File-backed baseline store under %ProgramData%\BootSeal:
+///   baseline.json - the manifest
+///   baseline.sig  - PKCS#1 SHA-256 signature over the exact manifest bytes (TPM key when available)
+///   baseline.pub  - exported public key; its SHA-256 is the offline-comparable fingerprint
+///   history.jsonl - append-only, hash-chained verdict trail; the genesis entry anchors the
+///                   creation-time baseline digest, so silent rewrites contradict the chain
+///
+/// Defense layers, honest about limits: the signature defeats non-TPM-aware tampering; the
+/// printed fingerprint + digest defeat full-disk rewrites ONLY if the user compares offline
+/// (`attest` command prints everything to anchor). A kernel attacker who calls the local TPM
+/// and rebuilds the chain is detectable solely via that offline comparison.
 /// </summary>
 public sealed class JsonBaselineStore
 {
@@ -27,17 +32,24 @@ public sealed class JsonBaselineStore
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
     };
 
+    private const string GenesisMarker = "genesis";
+    private const string GenesisKind = "BaselineCreated";
+
     public string Location { get; }
-    public string HistoryPath => Path.Combine(Path.GetDirectoryName(Location)!, "history.jsonl");
+    public string SignaturePath => Path.Combine(Directory, "baseline.sig");
+    public string PublicKeyPath => Path.Combine(Directory, "baseline.pub");
+    public string HistoryPath => Path.Combine(Directory, "history.jsonl");
     public string? LastError { get; private set; }
     private readonly string? _initError;
+
+    private string Directory => Path.GetDirectoryName(Location)!;
 
     public JsonBaselineStore(string? directory = null)
     {
         var dir = directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "BootSeal");
         try
         {
-            Directory.CreateDirectory(dir);
+            System.IO.Directory.CreateDirectory(dir);
         }
         catch (Exception ex)
         {
@@ -49,17 +61,51 @@ public sealed class JsonBaselineStore
         Location = Path.Combine(dir, "baseline.json");
     }
 
-    public BaselineManifest? Load() => Load(out _, out _);
+    // ---------------------------------------------------------------- save / load
 
-    public BaselineManifest? Load(out string currentDigest, out string lastRecordedDigest)
+    public void Save(BaselineManifest baseline, IBaselineSigner? signer = null)
     {
-        currentDigest = CurrentBaselineDigest;
-        lastRecordedDigest = LastHistoryBaselineDigest();
+        ThrowIfUnwritable();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(baseline, JsonOpts);
+        File.WriteAllBytes(Location, bytes);
+
+        if (signer is not null)
+        {
+            var signature = signer.SignHash(SHA256.HashData(bytes));
+            if (signature is not null)
+            {
+                File.WriteAllBytes(SignaturePath, signature);
+                File.WriteAllBytes(PublicKeyPath, signer.ExportPublicKey());
+            }
+            else
+            {
+                ClearSignature(); // signer present but refused (e.g. TPM busy) - fail visible, not stale
+            }
+        }
+        else
+        {
+            ClearSignature();
+        }
+
+        // Genesis entry: anchors the creation-time digest and starts the hash chain.
+        var digest = CurrentBaselineDigest;
+        var fingerprint = KeyFingerprint;
+        var summary = $"Baseline created ({baseline.CreatedByTool}, reason: {baseline.Reason})";
+        var genesisEntry = new HistoryEntry(DateTime.UtcNow, baseline.BootKey, GenesisKind, "Info",
+            summary, digest, fingerprint, GenesisMarker, null);
+        AppendHistory(genesisEntry with { EntryHash = HashEntry(GenesisMarker, genesisEntry) });
+    }
+
+    public BaselineManifest? Load() => Load(out _);
+
+    public BaselineManifest? Load(out BaselineIntegrity integrity)
+    {
+        integrity = ComputeIntegrity();
         LastError = null;
         if (!File.Exists(Location)) return null;
         try
         {
-            return JsonSerializer.Deserialize<BaselineManifest>(File.ReadAllText(Location), JsonOpts);
+            return JsonSerializer.Deserialize<BaselineManifest>(File.ReadAllBytes(Location), JsonOpts);
         }
         catch (Exception ex)
         {
@@ -67,6 +113,29 @@ public sealed class JsonBaselineStore
                         "It may have been tampered with or truncated - do NOT trust it; investigate, then rebase.";
             return null;
         }
+    }
+
+    /// <summary>Integrity of whatever is currently stored (safe to call without a loadable manifest).</summary>
+    public BaselineIntegrity ComputeIntegrity()
+    {
+        var digest = CurrentBaselineDigest;
+        var fingerprint = KeyFingerprint;
+
+        bool signaturePresent = File.Exists(SignaturePath) && File.Exists(PublicKeyPath);
+        bool signatureValid = false;
+        if (signaturePresent && File.Exists(Location))
+        {
+            var hash = SHA256.HashData(File.ReadAllBytes(Location));
+            signatureValid = BaselineSignature.Verify(hash, File.ReadAllBytes(SignaturePath), File.ReadAllBytes(PublicKeyPath));
+        }
+
+        var (chainValid, breakIndex, _) = VerifyHistoryChain();
+        bool genesisMatches = false;
+        var genesis = ReadEntries().FirstOrDefault(e => e.Kind == GenesisKind);
+        if (genesis is not null && digest.Length > 0)
+            genesisMatches = string.Equals(genesis.BaselineDigest, digest, StringComparison.OrdinalIgnoreCase);
+
+        return new BaselineIntegrity(signaturePresent, signatureValid, fingerprint, chainValid, breakIndex, genesisMatches);
     }
 
     /// <summary>SHA-256 of the stored baseline bytes; empty string when no baseline exists.</summary>
@@ -86,26 +155,84 @@ public sealed class JsonBaselineStore
         }
     }
 
-    public void Save(BaselineManifest baseline)
+    /// <summary>SHA-256 of the stored public key blob; null when the baseline is unsigned.</summary>
+    public string? KeyFingerprint
     {
-        ThrowIfUnwritable();
-        var tmp = Location + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(baseline, JsonOpts));
-        File.Move(tmp, Location, overwrite: true);
+        get
+        {
+            if (!File.Exists(PublicKeyPath)) return null;
+            try
+            {
+                return BaselineSignature.FingerprintOf(File.ReadAllBytes(PublicKeyPath));
+            }
+            catch
+            {
+                return null;
+            }
+        }
     }
 
-    public void AppendHistory(Verdict verdict, string bootKey, string baselineDigest)
+    private void ClearSignature()
+    {
+        foreach (var path in new[] { SignaturePath, PublicKeyPath })
+            if (File.Exists(path)) File.Delete(path);
+    }
+
+    // ---------------------------------------------------------------- history chain
+
+    public void AppendHistory(Verdict verdict, string bootKey, string baselineDigest, string? keyFingerprint = null, bool genesis = false)
     {
         ThrowIfUnwritable();
+        var prev = genesis ? GenesisMarker : (ReadEntries().LastOrDefault()?.EntryHash ?? GenesisMarker);
         var entry = new HistoryEntry(DateTime.UtcNow, bootKey, verdict.Kind.ToString(), verdict.Severity.ToString(),
-            verdict.Summary, baselineDigest);
+            verdict.Summary, baselineDigest, keyFingerprint, prev, HashEntry(prev, verdict, bootKey, baselineDigest, keyFingerprint));
         File.AppendAllText(HistoryPath, JsonSerializer.Serialize(entry, HistoryOpts) + Environment.NewLine);
     }
 
-    private void ThrowIfUnwritable()
+    private void AppendHistory(HistoryEntry entry)
     {
-        if (_initError is not null) throw new UnauthorizedAccessException(_initError);
+        ThrowIfUnwritable();
+        File.AppendAllText(HistoryPath, JsonSerializer.Serialize(entry, HistoryOpts) + Environment.NewLine);
     }
+
+    /// <summary>Walks the chain; a break means entries were edited, deleted, or reordered.</summary>
+    public (bool Valid, int? BreakIndex, string HeadHash) VerifyHistoryChain()
+    {
+        var entries = ReadEntries();
+        string expectedPrev = GenesisMarker;
+        string head = string.Empty;
+
+        // Legacy entries written before chaining have EntryHash == null; they are skipped
+        // from validation, and chaining starts fresh at the first entry that carries hashes.
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            if (string.IsNullOrEmpty(e.EntryHash)) continue;
+
+            var prev = string.IsNullOrEmpty(e.PrevHash) ? GenesisMarker : e.PrevHash;
+            if (!string.Equals(prev, expectedPrev, StringComparison.OrdinalIgnoreCase))
+                return (false, i, head);
+
+            var recomputed = HashEntry(prev, e);
+            if (!string.Equals(recomputed, e.EntryHash, StringComparison.OrdinalIgnoreCase))
+                return (false, i, head);
+
+            expectedPrev = e.EntryHash;
+            head = e.EntryHash;
+        }
+        return (true, null, head);
+    }
+
+    /// <summary>The creation-time digest recorded by the genesis entry - the local anchor for `attest`.</summary>
+    public string? CreationBaselineDigest() => ReadEntries().FirstOrDefault(e => e.Kind == GenesisKind)?.BaselineDigest;
+
+    internal static string HashEntry(string prevHash, Verdict verdict, string bootKey, string baselineDigest, string? keyFingerprint) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"{prevHash}|{verdict.Kind}|{verdict.Severity}|{verdict.Summary}|{bootKey}|{baselineDigest}|{keyFingerprint ?? ""}")));
+
+    private static string HashEntry(string prevHash, HistoryEntry e) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"{prevHash}|{e.Kind}|{e.Severity}|{e.Summary}|{e.BootKey}|{e.BaselineDigest}|{e.KeyFingerprint ?? ""}")));
 
     public IReadOnlyList<string> ReadHistory(int last)
     {
@@ -114,29 +241,42 @@ public sealed class JsonBaselineStore
         return lines.TakeLast(Math.Max(0, last)).ToArray();
     }
 
+    private List<HistoryEntry> ReadEntries()
+    {
+        if (!File.Exists(HistoryPath)) return [];
+        var entries = new List<HistoryEntry>();
+        foreach (var line in File.ReadAllLines(HistoryPath))
+        {
+            if (line.Length == 0) continue;
+            try
+            {
+                var e = JsonSerializer.Deserialize<HistoryEntry>(line, HistoryOpts);
+                if (e is not null) entries.Add(e);
+            }
+            catch
+            {
+                // Unparseable line: it cannot participate in the chain, and its presence is
+                // caught by VerifyHistoryChain when a later chained entry fails linkage.
+            }
+        }
+        return entries;
+    }
+
+    private void ThrowIfUnwritable()
+    {
+        if (_initError is not null) throw new UnauthorizedAccessException(_initError);
+    }
+
     public sealed record HistoryEntry(
         [property: JsonPropertyName("utc")] DateTime Utc,
         [property: JsonPropertyName("bootKey")] string BootKey,
         [property: JsonPropertyName("kind")] string Kind,
         [property: JsonPropertyName("severity")] string Severity,
         [property: JsonPropertyName("summary")] string Summary,
-        [property: JsonPropertyName("baselineDigest")] string BaselineDigest);
-
-    private string LastHistoryBaselineDigest()
-    {
-        if (!File.Exists(HistoryPath)) return string.Empty;
-        try
-        {
-            var lines = File.ReadAllLines(HistoryPath).Where(l => l.Length > 0).ToArray();
-            if (lines.Length == 0) return string.Empty;
-            var entry = JsonSerializer.Deserialize<HistoryEntry>(lines[^1], HistoryOpts);
-            return entry?.BaselineDigest ?? string.Empty;
-        }
-        catch
-        {
-            return string.Empty;
-        }
-    }
+        [property: JsonPropertyName("baselineDigest")] string BaselineDigest,
+        [property: JsonPropertyName("keyFingerprint")] string? KeyFingerprint,
+        [property: JsonPropertyName("prevHash")] string? PrevHash,
+        [property: JsonPropertyName("entryHash")] string? EntryHash);
 }
 
 /// <summary>Shared wiring that captures one full evidence bundle, converting per-source failures into ProbeErrors instead of aborting.</summary>

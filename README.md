@@ -53,6 +53,14 @@ Exit codes for automation: `0` clean, `1` needs review, `2` tamper suspected, `3
 
 `baseline` is guarded: it shows exactly what it is about to trust (Secure Boot state, VBS, ESP file count, dbx signatures, any anomaly warnings) and asks you to type `TRUST` - or pass `--yes` explicitly in automation. Blessing an already-compromised machine is the one mistake this tool cannot recover from.
 
+### Baseline trust anchors (tamper evidence)
+
+The digest and key fingerprint printed at creation - **record both off-machine**. Three layers protect the reference:
+
+1. **TPM signature** - the manifest is signed by a TPM-resident key (Microsoft Platform Crypto Provider, PKCS#1 SHA-256); `baseline.sig`/`baseline.pub` sit next to the manifest and every load verifies the signature in software. Rewrites by anything that cannot call your TPM fail verification and raise `BaselineTampered`.
+2. **Hash-chained history** - each verdict entry commits to its predecessor, and the genesis entry anchors the creation-time digest. Edits, deletions, reordering, or silent baseline replacement break the chain.
+3. **Out-of-band attestation** - `BootSeal attest` prints the digest, key fingerprint, creation anchor, current PCRs, and chain head; `verify --attest <fingerprint>` fails hard when the signing key differs from your recorded copy. This offline comparison is the only check a kernel-level adversary (who can call the local TPM too) cannot forge.
+
 ## Anomaly scanning (works before any baseline exists)
 
 `verify` and `scan` both run baseline-free heuristics over the boot partitions - patterns that look wrong on *any* machine:
@@ -77,8 +85,8 @@ Exit codes for automation: `0` clean, `1` needs review, `2` tamper suspected, `3
 
 ## Honest limits
 
-- A **kernel-level attacker controls what the OS reports** - files, even TBS responses. BootSeal raises the bar enormously against every realistic consumer bootkit and ESP writer, but the paranoid-tier check is *external*: verify from WinPE, or compare the printed baseline digest out-of-band. Remote attestation is on the roadmap.
-- The baseline itself is protected by digest history, not by hardware yet. Signing it with a TPM-resident NCrypt key is on the roadmap.
+- A **kernel-level attacker controls what the OS reports** - files, even TBS responses. BootSeal raises the bar enormously against every realistic consumer bootkit and ESP writer, but the paranoid-tier check is *external*: verify from WinPE, run `attest`, or use `verify --attest` against your offline fingerprint copy. Remote attestation (fleet) is on the roadmap.
+- The TPM signature is tamper-*evidence*, not tamper-*prevention*: a kernel attacker who calls the local TPM can re-sign. Only the offline fingerprint comparison catches that - which is why `attest` exists.
 - A firmware password + Secure Boot enabled still matters at layer zero: BootSeal *detects* tampering; it cannot stop someone booting from USB in the first place.
 - Windows updates legitimately rewrite bootmgr/BCD/dbx. Expect `BootChainChanged`/`PolicyChanged` verdicts after updates - confirm against update history, then `baseline --force --reason "KB update"`.
 

@@ -11,7 +11,7 @@ namespace BootSeal.Cli;
 /// </summary>
 public static class Program
 {
-    private const string ToolVersion = "BootSeal 2026.11.17.2";
+    private const string ToolVersion = "BootSeal 2026.11.17.3";
 
     public static int Main(string[] args)
     {
@@ -22,7 +22,7 @@ public static class Program
             return command switch
             {
                 "baseline" => RunBaseline(args),
-                "verify" => RunVerify(),
+                "verify" => RunVerify(args),
                 "scan" => RunScan(),
                 "install" => RunInstall(),
                 "uninstall" => RunUninstall(),
@@ -30,6 +30,7 @@ public static class Program
                 "report" => RunReport(args),
                 "dbx-check" => RunDbxCheck(),
                 "status" => RunStatus(),
+                "attest" => RunAttest(),
                 "--help" or "-h" or "help" => Help(),
                 _ => Unknown(command),
             };
@@ -51,7 +52,7 @@ public static class Program
         string reason = ReadOption(args, "--reason") ?? "initial baseline";
 
         var store = new JsonBaselineStore();
-        var existing = store.Load(out _, out _);
+        var existing = store.Load();
         if (existing is not null && !force)
         {
             Console.WriteLine($"A baseline already exists (created {existing.CreatedUtc:u}, reason: \"{existing.Reason}\").");
@@ -61,6 +62,7 @@ public static class Program
         }
 
         Console.WriteLine("Capturing boot evidence and building the baseline...");
+        var signer = TpmBaselineSigner.TryCreate();
         var bundle = CaptureBundle();
         var manifest = new BaselineManifest(
             SchemaVersion: 1,
@@ -74,7 +76,8 @@ public static class Program
             WinRe: bundle.WinRe,
             Gpt: bundle.Gpt,
             Uefi: bundle.Uefi,
-            DeviceGuard: bundle.DeviceGuard);
+            DeviceGuard: bundle.DeviceGuard,
+            SigningKeyFingerprint: signer?.Fingerprint);
 
         // Guarded adoption: a baseline recorded on an already-compromised machine blesses the
         // compromise. Make the user consciously accept what is being trusted - unless they
@@ -105,7 +108,7 @@ public static class Program
             }
         }
 
-        store.Save(manifest);
+        store.Save(manifest, signer);
         string digest = store.CurrentBaselineDigest;
 
         Console.ForegroundColor = ConsoleColor.Green;
@@ -118,9 +121,11 @@ public static class Program
         Console.WriteLine();
         Console.ForegroundColor = ConsoleColor.Yellow;
         Console.WriteLine($"Baseline digest: {digest}");
+        Console.WriteLine($"Key fingerprint: {signer?.Fingerprint ?? "(unsigned - TPM key unavailable; rebase on TPM hardware for signing)"}");
         Console.ResetColor();
-        Console.WriteLine("Record this digest somewhere off-machine (password manager, printed paper). " +
-                          "If it ever changes without you running --force, your baseline was rewritten.");
+        Console.WriteLine("Record BOTH lines somewhere off-machine (password manager, printed paper). " +
+                          "If either ever changes without you running --force, your baseline was rewritten - " +
+                          "verify with `BootSeal attest` and your offline copy.");
         if (bundle.ProbeErrors.Count > 0)
             PrintProbeErrors(bundle);
         return 0;
@@ -128,10 +133,10 @@ public static class Program
 
     // ---------------------------------------------------------------- verify
 
-    private static int RunVerify()
+    private static int RunVerify(string[] args)
     {
         var store = new JsonBaselineStore();
-        var baseline = store.Load(out _, out _);
+        var baseline = store.Load(out var integrity);
         if (store.LastError is not null)
         {
             Console.ForegroundColor = ConsoleColor.Red;
@@ -140,14 +145,32 @@ public static class Program
         }
 
         var bundle = CaptureBundle();
-        var verdict = VerdictEngine.Evaluate(baseline, bundle);
+        var verdict = VerdictEngine.Evaluate(baseline, bundle, integrity);
 
         PrintVerdict(verdict, bundle);
         if (baseline is not null)
-            store.AppendHistory(verdict, bundle.BootKey, store.CurrentBaselineDigest);
+            store.AppendHistory(verdict, bundle.BootKey, store.CurrentBaselineDigest, store.KeyFingerprint);
 
         if (verdict.Severity == Severity.Critical)
             Alerts.Raise($"{verdict.Kind}: {verdict.Summary}");
+
+        // Out-of-band anchor check: the user recorded the key fingerprint offline at
+        // baseline time; a mismatch means the signing key (and possibly everything else)
+        // was replaced - no local check can clear it, only the offline copy can.
+        var expected = ReadOption(args, "--attest");
+        if (expected is not null && baseline is not null)
+        {
+            if (integrity.KeyFingerprint is null || !integrity.KeyFingerprint.Equals(expected, StringComparison.OrdinalIgnoreCase))
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine($"!! OUT-OF-BAND MISMATCH: key fingerprint is {integrity.KeyFingerprint ?? "(none)"}, expected {expected}.");
+                Console.ResetColor();
+                return 2;
+            }
+            Console.ForegroundColor = ConsoleColor.Green;
+            Console.WriteLine($"Out-of-band fingerprint matches your recorded copy ({Short(expected)}).");
+            Console.ResetColor();
+        }
 
         return verdict.Severity switch
         {
@@ -155,6 +178,50 @@ public static class Program
             Severity.Warning => 1,
             _ => 0,
         };
+    }
+
+    // ---------------------------------------------------------------- attest
+
+    private static int RunAttest()
+    {
+        var store = new JsonBaselineStore();
+        var baseline = store.Load(out var integrity);
+
+        Console.WriteLine("Out-of-band attestation block - compare every line against your offline copy.");
+        Console.WriteLine(new string('-', 72));
+        Console.WriteLine($"Baseline digest:    {Present(store.CurrentBaselineDigest)}");
+        Console.WriteLine($"  created:          {(baseline is null ? "(no baseline)" : $"{baseline.CreatedUtc:u} - {baseline.Reason}")}");
+        Console.WriteLine($"  creation digest:  {Present(store.CreationBaselineDigest())}");
+        Console.WriteLine($"  genesis matches:  {integrity.GenesisMatchesBaseline}");
+        Console.WriteLine($"Key fingerprint:    {Present(integrity.KeyFingerprint)}");
+        Console.WriteLine($"  signature:        {(integrity.SignaturePresent ? (integrity.SignatureValid ? "present and valid" : "PRESENT BUT INVALID") : "unsigned")}");
+        var (chainValid, chainBreak, chainHead) = store.VerifyHistoryChain();
+        Console.WriteLine($"History chain:      {(chainValid ? $"intact, head {Short(chainHead)}" : $"BROKEN at entry {chainBreak}")}");
+
+        var tpm = new TpmEvidence();
+        if (tpm.IsAvailable)
+        {
+            Console.WriteLine("TPM PCRs (current boot):");
+            foreach (var (index, value) in tpm.ReadPcrs().Values.OrderBy(kv => kv.Key))
+                Console.WriteLine($"  PCR{index}: {value}");
+        }
+        else
+        {
+            Console.WriteLine("TPM PCRs:           (unavailable in this session - run elevated)");
+        }
+
+        Console.WriteLine(new string('-', 72));
+        Console.WriteLine("If any line differs from your offline copy, this machine's baseline trust is broken.");
+        return integrity.SignaturePresent && !integrity.SignatureValid ? 2 : 0;
+    }
+
+    private static string Present(string? value) =>
+        string.IsNullOrEmpty(value) ? "(none)" : value;
+
+    private static string Short(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return "(none)";
+        return value.Length <= 16 ? value : value[..16] + "...";
     }
 
     // ---------------------------------------------------------------- scan
@@ -384,7 +451,7 @@ public static class Program
         }
 
         var store = new JsonBaselineStore();
-        var baseline = store.Load(out _, out _);
+        var baseline = store.Load();
         Console.WriteLine($"Baseline:        {(baseline is null ? "none - run `BootSeal baseline`" : $"created {baseline.CreatedUtc:u}, digest {store.CurrentBaselineDigest[..16]}...")}");
         var (gate, alertTask) = ScheduledTasks.QueryBoth();
         Console.WriteLine($"Installed:       {(gate ? "gate task on" : "gate task off")}, {(alertTask ? "alert task on" : "alert task off")} - `install` to register");
@@ -464,6 +531,8 @@ public static class Program
               BootSeal baseline [--yes] [--force --reason] create (or consciously replace) the trusted reference
               BootSeal verify                             check partitions against the baseline and this boot's measurements
               BootSeal scan                               baseline-free anomaly patterns on the boot partitions
+              BootSeal attest                             print the out-of-band attestation block (digest, key fingerprint, PCRs)
+              BootSeal verify --attest <fingerprint>      fail hard when the signing key differs from your offline copy
               BootSeal report [--last N]                  show recent verdict history
               BootSeal dbx-check                          Secure Boot revocation status + bootloader brick-safety
               BootSeal status                             quick state: TPM, PCRs, Secure Boot, VBS, baseline, installation

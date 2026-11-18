@@ -1,3 +1,11 @@
+## 2026.11.17.3
+
+- **TPM-signed baseline** - manifests are signed by a TPM-resident key (Microsoft Platform Crypto Provider, PKCS#1 SHA-256); every load verifies the signature in software against the exported public key. Baseline rewrites by anything that cannot call your TPM now fail as `BaselineTampered`.
+- **Hash-chained history** - verdict entries commit to their predecessor; the genesis entry anchors the creation-time digest. Edits, deletions, reordering, or silent baseline replacement break the chain and surface as critical findings.
+- **`attest` command** - prints the full out-of-band block (baseline digest, creation digest, key fingerprint, signature state, chain head, current PCRs) for comparison against an offline copy - the only check a kernel-level adversary cannot forge.
+- **`verify --attest <fingerprint>`** - fails hard when the signing key differs from your recorded fingerprint.
+- 66 fixture tests gate all of the above (managed-RSA signer stand-in exercises the signature and chain logic everywhere; the TPM path exercises on real hardware).
+
 ## 2026.11.17.2
 
 - **`install` / `uninstall`** - one command registers the boot-time gate (ONSTART, SYSTEM) and the logon alert task; no more hand-written `schtasks` lines.

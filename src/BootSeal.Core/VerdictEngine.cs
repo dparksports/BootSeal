@@ -10,7 +10,7 @@ namespace BootSeal.Core;
 /// </summary>
 public static class VerdictEngine
 {
-    public static Verdict Evaluate(BaselineManifest? baseline, EvidenceBundle now)
+    public static Verdict Evaluate(BaselineManifest? baseline, EvidenceBundle now, BaselineIntegrity? integrity = null)
     {
         // Baseline-free anomaly heuristics run always - they work even before a baseline exists.
         var anomalyFindings = AnomalyRules.ScanAll(now);
@@ -161,6 +161,26 @@ public static class VerdictEngine
         if (sinceBootHits > 0)
             return new Verdict(VerdictKind.TamperedSinceBoot, Severity.Critical,
                 $"TAMPERED SINCE BOOT: {sinceBootHits} boot-measured file(s) no longer match their measurements.", findings);
+
+        // 1.5) Baseline trust anchors: signature, history chain, creation-time anchor.
+        if (integrity is not null)
+        {
+            if (integrity.SignaturePresent && !integrity.SignatureValid)
+                return new Verdict(VerdictKind.BaselineTampered, Severity.Critical,
+                    "Baseline signature does not verify - baseline.json was rewritten or re-signed outside a conscious rebase.", findings);
+            if (!integrity.ChainValid)
+                return new Verdict(VerdictKind.BaselineTampered, Severity.Critical,
+                    $"The verdict history trail was edited or truncated (first break at entry {integrity.ChainBreakIndex}).", findings);
+            if (!integrity.GenesisMatchesBaseline)
+                return new Verdict(VerdictKind.BaselineTampered, Severity.Critical,
+                    "The baseline digest no longer matches the digest recorded when it was created - the baseline file was replaced.", findings);
+
+            if (integrity.SignaturePresent && integrity.SignatureValid)
+                findings.Add(new Finding("integrity", $"Baseline signature verified (key fingerprint {Short(integrity.KeyFingerprint)}).", Severity.Info));
+            else
+                findings.Add(new Finding("integrity",
+                    "Baseline is unsigned (no TPM key at creation). Rebase on a machine with TPM to get signature anchoring.", Severity.Info));
+        }
 
         // 2) Secure Boot regression.
         if (secureBootOff || setupMode)
