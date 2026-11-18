@@ -35,11 +35,11 @@ public static class AnomalyRules
     private const long WinReMaxHealthyBytes = 4L * 1024 * OneMiB;
     private const long GapWarnBytes = 1 * OneMiB;
 
-    public static IReadOnlyList<Finding> ScanAll(EvidenceBundle bundle)
+    public static IReadOnlyList<Finding> ScanAll(EvidenceBundle bundle, BootAllowList? allowList = null)
     {
         var findings = new List<Finding>();
-        findings.AddRange(ScanEsp(bundle.EspFiles, bundle.EspInspections));
-        findings.AddRange(ScanGpt(bundle.Gpt));
+        findings.AddRange(ScanEsp(bundle.EspFiles, bundle.EspInspections, allowList));
+        findings.AddRange(ScanGpt(bundle.Gpt, allowList));
         findings.AddRange(ScanWinRe(bundle.WinRe, bundle.Gpt));
         findings.AddRange(ScanBcd(bundle.Bcd));
         return findings;
@@ -48,16 +48,19 @@ public static class AnomalyRules
     // ---------------------------------------------------------------- ESP
 
     public static IReadOnlyList<Finding> ScanEsp(
-        IReadOnlyList<FileRecord> files, IReadOnlyList<EspFileInspection> inspections)
+        IReadOnlyList<FileRecord> files, IReadOnlyList<EspFileInspection> inspections, BootAllowList? allowList = null)
     {
         var findings = new List<Finding>();
         var inspectionsByPath = inspections.ToDictionary(i => i.Path, i => i, StringComparer.Ordinal);
 
         foreach (var file in files)
         {
-            // 1. Unknown top-level EFI folders (OEM tools exist legitimately - Warning, not Critical).
+            // 1. Unknown top-level EFI folders (OEM tools and declared dual-boot loaders are
+            //    legitimate - Warning, not Critical; the allow-list covers intentional ones).
             var parts = file.Path.Split('\\');
-            if (parts.Length >= 2 && parts[0] == "efi" && !KnownEfiFolders.Contains(parts[1]))
+            if (parts.Length >= 2 && parts[0] == "efi" &&
+                !KnownEfiFolders.Contains(parts[1]) &&
+                allowList?.AllowsFolder(parts[1]) != true)
                 findings.Add(new Finding("anomaly",
                     $"Unknown EFI folder '\\EFI\\{parts[1]}\\' contains '{file.Path}'. OEM tools are legitimate; " +
                     "anything else is worth identifying.", Severity.Warning));
@@ -111,7 +114,7 @@ public static class AnomalyRules
 
     // ---------------------------------------------------------------- GPT
 
-    public static IReadOnlyList<Finding> ScanGpt(GptLayout? layout)
+    public static IReadOnlyList<Finding> ScanGpt(GptLayout? layout, BootAllowList? allowList = null)
     {
         if (layout is null) return Array.Empty<Finding>();
         var findings = new List<Finding>();
@@ -126,7 +129,7 @@ public static class AnomalyRules
                     $"MSR partition is {sizeBytes / OneMiB} MB (stock is 16 MB). An inflated MSR is a known payload stash.",
                     Severity.Critical));
 
-            if (!GptPartitionTypes.IsKnown(p.TypeGuid))
+            if (!GptPartitionTypes.IsKnown(p.TypeGuid) && allowList?.AllowsGuid(p.TypeGuid) != true)
                 findings.Add(new Finding("anomaly",
                     $"Partition {p.Index} has unrecognized type GUID {p.TypeGuid} ('{p.Name}'), {sizeBytes / OneMiB} MB.",
                     Severity.Warning));

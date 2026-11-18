@@ -182,6 +182,52 @@ public class AnomalyRulesTests
         Assert.Contains(findings, f => f.Severity == Severity.Warning);
     }
 
+    // ---------------------------------------------------------------- allow-list
+
+    [Fact]
+    public void AllowListedFolder_IsNotFlagged()
+    {
+        var files = new[] { F("efi\\ubuntu\\grubx64.efi") };
+        var without = AnomalyRules.ScanEsp(files, []);
+        Assert.NotEmpty(without);
+
+        var allowList = new BootAllowList(["ubuntu"], []);
+        var with = AnomalyRules.ScanEsp(files, [], allowList);
+        Assert.DoesNotContain(with, f => f.Detail.Contains("ubuntu"));
+    }
+
+    [Fact]
+    public void AllowListedGuid_IsNotFlagged()
+    {
+        var custom = "01234567-89ab-cdef-0123-456789abcdef";
+        var layout = Layout((1, EfiType, 2048, 4095, "EFI"), (2, custom, 4096, 8191, "custom"));
+        Assert.Contains(AnomalyRules.ScanGpt(layout), f => f.Detail.Contains("unrecognized type GUID"));
+
+        var allowList = new BootAllowList([], [custom]);
+        Assert.DoesNotContain(AnomalyRules.ScanGpt(layout, allowList), f => f.Detail.Contains("unrecognized type GUID"));
+    }
+
+    [Fact]
+    public void AllowList_DoesNotSilenceStructuralRules()
+    {
+        // Declaring a folder trusted must not also silence a writable+executable section in it.
+        var inspection = new EspFileInspection(
+            "efi\\ubuntu\\grubx64.efi", new PeInspection(true, false, true, 4, 0x1000));
+        var allowList = new BootAllowList(["ubuntu"], []);
+        var findings = AnomalyRules.ScanEsp([F("efi\\ubuntu\\grubx64.efi")], [inspection], allowList);
+        Assert.Contains(findings, f => f.Severity == Severity.Critical && f.Detail.Contains("writable AND executable"));
+    }
+
+    [Fact]
+    public void Engine_AppliesAllowList()
+    {
+        // Dual-boot ESP: without the allow-list this lands in AnomalyDetected-level findings;
+        // with it, the unknown-folder warning disappears (nothing critical remains).
+        var bundle = Bundle(esp: [F("efi\\ubuntu\\grubx64.efi")]);
+        Assert.NotEmpty(AnomalyRules.ScanAll(bundle));
+        Assert.Empty(AnomalyRules.ScanAll(bundle, new BootAllowList(["ubuntu"], [])));
+    }
+
     // ---------------------------------------------------------------- integration
 
     [Fact]

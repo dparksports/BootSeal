@@ -36,6 +36,7 @@ public sealed class JsonBaselineStore
     private const string GenesisKind = "BaselineCreated";
 
     public string Location { get; }
+    public string StoreDirectory => Directory;
     public string SignaturePath => Path.Combine(Directory, "baseline.sig");
     public string PublicKeyPath => Path.Combine(Directory, "baseline.pub");
     public string HistoryPath => Path.Combine(Directory, "history.jsonl");

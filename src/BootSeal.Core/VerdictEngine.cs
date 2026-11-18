@@ -10,10 +10,10 @@ namespace BootSeal.Core;
 /// </summary>
 public static class VerdictEngine
 {
-    public static Verdict Evaluate(BaselineManifest? baseline, EvidenceBundle now, BaselineIntegrity? integrity = null)
+    public static Verdict Evaluate(BaselineManifest? baseline, EvidenceBundle now, BaselineIntegrity? integrity = null, BootAllowList? allowList = null)
     {
         // Baseline-free anomaly heuristics run always - they work even before a baseline exists.
-        var anomalyFindings = AnomalyRules.ScanAll(now);
+        var anomalyFindings = AnomalyRules.ScanAll(now, allowList);
         var criticalAnomaly = anomalyFindings.Any(f => f.Severity == Severity.Critical);
 
         if (baseline is null)

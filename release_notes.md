@@ -1,3 +1,10 @@
+## 2026.11.17.5
+
+- **`allowlist` command** - declare trust for intentional configurations (dual-boot loaders like `\EFI\ubuntu`, third-party boot managers, custom partition type GUIDs) so dual-boot machines stop crying wolf. Only relaxes "unknown folder/GUID" patterns; structural rules (writable+executable sections, lookalikes, scripts, MSR inflation, gaps) always stay on.
+- **Release automation** - `scripts\release.ps1 -Version <n>` runs the entire pipeline: version bump → local CI gate → self-contained publish → zip + SHA256 checksums → commit + tag → GitHub release with notes extracted from `release_notes.md`.
+- **`--store` on `attest`** - point at a copied baseline directory (WinPE workflows).
+- 79 fixture tests (up from 75) gate the allow-list filtering.
+
 ## 2026.11.17.4
 
 - **Windows Update correlation** - servicing context (KB ids + build revision, both locale-free) is captured with every verify and recorded in the baseline: `BootChainChanged` now says "`updates KB5034441, KB5025885 - rebase if you recognize them`" vs "`no Windows updates in 14 days - UNEXPLAINED`".

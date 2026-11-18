@@ -24,14 +24,15 @@ public static class Program
             {
                 "baseline" => RunBaseline(args),
                 "verify" => RunVerify(args),
-                "scan" => RunScan(),
+                "scan" => RunScan(args),
                 "install" => RunInstall(),
                 "uninstall" => RunUninstall(),
                 "alert" => RunAlert(),
                 "report" => RunReport(args),
                 "dbx-check" => RunDbxCheck(),
                 "status" => RunStatus(),
-                "attest" => RunAttest(),
+                "attest" => RunAttest(args),
+                "allowlist" => RunAllowList(args),
                 "--help" or "-h" or "help" => Help(),
                 _ => Unknown(command),
             };
@@ -84,7 +85,7 @@ public static class Program
         // Guarded adoption: a baseline recorded on an already-compromised machine blesses the
         // compromise. Make the user consciously accept what is being trusted - unless they
         // passed --yes, or the run is non-interactive (scheduled/service contexts).
-        var preCheck = AnomalyRules.ScanAll(bundle);
+        var preCheck = AnomalyRules.ScanAll(bundle, AllowListFile.Load(store.StoreDirectory));
         if (!args.Contains("--yes"))
         {
             Console.WriteLine();
@@ -151,7 +152,7 @@ public static class Program
             Console.WriteLine("(WinPE detected - add --offline for a clean external-verification verdict)");
 
         var bundle = CaptureBundle(offlineContext: offline);
-        var verdict = VerdictEngine.Evaluate(baseline, bundle, integrity);
+        var verdict = VerdictEngine.Evaluate(baseline, bundle, integrity, AllowListFile.Load(store.StoreDirectory));
 
         PrintVerdict(verdict, bundle);
         if (baseline is not null)
@@ -188,9 +189,9 @@ public static class Program
 
     // ---------------------------------------------------------------- attest
 
-    private static int RunAttest()
+    private static int RunAttest(string[] args)
     {
-        var store = new JsonBaselineStore();
+        var store = new JsonBaselineStore(ReadOption(args, "--store"));
         var baseline = store.Load(out var integrity);
 
         Console.WriteLine("Out-of-band attestation block - compare every line against your offline copy.");
@@ -232,13 +233,15 @@ public static class Program
 
     // ---------------------------------------------------------------- scan
 
-    private static int RunScan()
+    private static int RunScan(string[] args)
     {
         ProcessUtil.RequireElevation("scan the boot partitions for anomaly patterns");
+        var store = new JsonBaselineStore(ReadOption(args, "--store"));
+        var allowList = AllowListFile.Load(store.StoreDirectory);
 
         Console.WriteLine("Capturing boot evidence for pattern scan...");
         var bundle = CaptureBundle();
-        var findings = AnomalyRules.ScanAll(bundle);
+        var findings = AnomalyRules.ScanAll(bundle, allowList);
 
         Console.WriteLine();
         Console.WriteLine($"ESP files: {bundle.EspFiles.Count}   PE inspections: {bundle.EspInspections.Count(i => i.Inspection.IsPe)}   " +
@@ -316,6 +319,89 @@ public static class Program
     }
 
     private static int RunAlert() => Alerts.ShowPending();
+
+    // ---------------------------------------------------------------- allowlist
+
+    /// <summary>
+    /// Declared trust for intentional configurations (dual-boot loaders, custom partition
+    /// types). Only relaxes the "unknown folder"/"unknown GUID" rules - every other
+    /// anomaly pattern (writable+executable sections, lookalikes, scripts, MSR inflation,
+    /// gaps) stays on regardless of the allow-list.
+    /// </summary>
+    private static int RunAllowList(string[] args)
+    {
+        // list works anywhere; mutations need the store to be writable.
+        var store = new JsonBaselineStore(ReadOption(args, "--store"));
+        var sub = args.Length > 1 ? args[1].ToLowerInvariant() : "list";
+
+        if (sub == "list")
+        {
+            var list = AllowListFile.Load(store.StoreDirectory);
+            Console.WriteLine("EFI folders treated as known:");
+            foreach (var f in list.EfiFolders) Console.WriteLine($"  \\EFI\\{f}\\");
+            if (list.EfiFolders.Count == 0) Console.WriteLine("  (none)");
+            Console.WriteLine("Partition type GUIDs treated as known:");
+            foreach (var g in list.PartitionTypeGuids) Console.WriteLine($"  {g}");
+            if (list.PartitionTypeGuids.Count == 0) Console.WriteLine("  (none)");
+            Console.WriteLine();
+            Console.WriteLine($"Source: {store.StoreDirectory}\\allowlist.json");
+            return 0;
+        }
+
+        ProcessUtil.RequireElevation("modify the anomaly allow-list");
+
+        if (sub == "clear")
+        {
+            AllowListFile.Save(store.StoreDirectory, BootAllowList.Empty);
+            Console.WriteLine("Allow-list cleared.");
+            return 0;
+        }
+
+        // add|remove folder <name>   |   add|remove guid <guid>
+        if (args.Length < 4 || args[2] is not ("folder" or "guid"))
+        {
+            Console.WriteLine("Usage: BootSeal allowlist add|remove folder <name>");
+            Console.WriteLine("       BootSeal allowlist add|remove guid <type-guid>");
+            Console.WriteLine("       BootSeal allowlist list|clear");
+            return 1;
+        }
+        var verb = sub;
+        var kind = args[2];
+        var value = args[3];
+
+        var current = AllowListFile.Load(store.StoreDirectory);
+        bool add = verb == "add";
+
+        if (kind == "folder")
+        {
+            if (!value.All(char.IsAsciiLetterOrDigit) || value.Length is < 2 or > 32)
+            {
+                Console.Error.WriteLine($"'{value}' does not look like an EFI folder name (ASCII letters/digits, 2-32 chars).");
+                return 1;
+            }
+            var folders = current.EfiFolders.ToList();
+            if (add && !folders.Contains(value, StringComparer.OrdinalIgnoreCase)) folders.Add(value);
+            if (!add) folders.RemoveAll(f => f.Equals(value, StringComparison.OrdinalIgnoreCase));
+            AllowListFile.Save(store.StoreDirectory, new BootAllowList(folders, current.PartitionTypeGuids));
+            Console.WriteLine($"{(add ? "Added" : "Removed")} \\EFI\\{value}\\ {(add ? "to" : "from")} the allow-list.");
+        }
+        else
+        {
+            if (!Guid.TryParseExact(value, "D", out _))
+            {
+                Console.Error.WriteLine($"'{value}' is not a GUID of the form 00000000-0000-0000-0000-000000000000.");
+                return 1;
+            }
+            var guids = current.PartitionTypeGuids.ToList();
+            if (add && !guids.Contains(value, StringComparer.OrdinalIgnoreCase)) guids.Add(value.ToLowerInvariant());
+            if (!add) guids.RemoveAll(g => g.Equals(value, StringComparison.OrdinalIgnoreCase));
+            AllowListFile.Save(store.StoreDirectory, new BootAllowList(current.EfiFolders, guids));
+            Console.WriteLine($"{(add ? "Added" : "Removed")} partition GUID {value.ToLowerInvariant()} {(add ? "to" : "from")} the allow-list.");
+        }
+
+        Console.WriteLine("Note: the allow-list only relaxes 'unknown folder/GUID' patterns - structural anomalies stay on.");
+        return 0;
+    }
 
     // ---------------------------------------------------------------- report
 
@@ -562,6 +648,7 @@ public static class Program
               BootSeal baseline [--yes] [--force --reason] create (or consciously replace) the trusted reference
               BootSeal verify                             check partitions against the baseline and this boot's measurements
               BootSeal scan                               baseline-free anomaly patterns on the boot partitions
+              BootSeal allowlist list|add|remove|clear    declare trust for intentional dual-boot loaders / partition GUIDs
               BootSeal attest                             print the out-of-band attestation block (digest, key fingerprint, PCRs)
               BootSeal verify --attest <fingerprint>      fail hard when the signing key differs from your offline copy
               BootSeal verify --offline --store <dir>     external verification from WinPE (disk-level checks only)

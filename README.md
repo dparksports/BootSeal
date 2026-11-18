@@ -85,6 +85,23 @@ X:\> BootSeal.exe verify --offline --store D:\BootSeal
 - **WinRE plausibility** - a tiny `winre.wim` (stock: hundreds of MB) is a replaced image
 - **BCD semantics** (best-effort, keys are localized) - `testsigning`/`nointegritychecks` load options, hypervisor launch off, recovery disabled
 
+### Allow-listing intentional configurations (dual boot, custom partitions)
+
+Dual-booting Linux or running a third-party boot manager? Declare it once, and the "unknown EFI folder"/"unknown partition GUID" patterns stop firing - while every structural rule (writable+executable sections, lookalike names, scripts, MSR inflation) stays on:
+
+```text
+BootSeal allowlist add folder ubuntu          # \EFI\ubuntu\ becomes known
+BootSeal allowlist add guid 01234567-89ab-cdef-0123-456789abcdef
+BootSeal allowlist list
+BootSeal allowlist remove folder ubuntu
+```
+
+The allow-list lives in `allowlist.json` next to the baseline and applies to `verify` and `scan`. It is trust you declared while calm, not a mute button.
+
+## Releases
+
+`scripts\release.ps1 -Version <yyyy.mm.dd.n>` runs the whole pipeline: version bump → local CI gate → self-contained publish → zip + SHA256 → commit + tag → push → GitHub release (notes come from the matching `## <version>` section in `release_notes.md` - write them first). Releases are currently **unsigned**: expect a SmartScreen "More info → Run anyway" prompt, which is exactly the behavior this tool teaches users to question. To fix that properly, sign the published `BootSeal.exe` with `signtool sign /fd SHA256 /tr <timestamp> /a` and a trusted code-signing certificate before packaging.
+
 ## What it checks, in detail
 
 - **ESP contents** - every file, SHA-256, mounted and unmounted cleanly each run
