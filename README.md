@@ -142,4 +142,10 @@ Pure-fixture tests run everywhere (CI included); anything needing a real TPM, el
 
 BootSeal extracts and completes the boot-integrity thread that started in [SystemMonitor](https://github.com/dparksports/SystemMonitor) (now AutoCommand): the UEFI db/dbx watcher, the DBX brick-safety checks, and the boot-timeline tracker - with the missing half added: TPM measured-boot evidence, a signed-verdict engine, and real fixtures. The sigcheck dependency is gone; the PE image hash is computed natively.
 
-Apache-2.0. No telemetry, nothing leaves the machine.
+No telemetry, nothing leaves the machine.
+
+---
+
+Copyright © 2026 Dan Park.
+Released under the [Apache License 2.0](LICENSE).
+Made with ❤️ in California.
