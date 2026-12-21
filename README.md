@@ -32,6 +32,10 @@ BootSeal closes that gap. It anchors boot evidence in hardware (the TPM), then c
 | `AnomalyDetected` | Baseline-free anomaly pattern (see scanning section) | review → **critical** |
 | `Inconclusive` | No TPM evidence available this session | review |
 
+## Install
+
+Download `BootSeal-<version>-win-x64.zip` from the [releases page](https://github.com/dparksports/BootSeal/releases/latest) (the current release also ships a `checksums.txt` to verify it against), unzip anywhere, and run `BootSeal.exe` from an elevated terminal. No installer, no runtime to install - the publish is self-contained. Releases are currently unsigned, so expect SmartScreen's "More info → Run anyway" prompt.
+
 ## Using it
 
 Requires: Windows 10/11, UEFI + GPT, TPM 2.0, an elevated terminal.
